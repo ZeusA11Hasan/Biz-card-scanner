@@ -15,7 +15,8 @@ try:
 except ImportError:
     boto3 = None
 
-from auth import auth_enabled, handle_auth, identity_from_event, google_client_id
+from auth import auth_enabled, handle_auth, identity_from_event, google_client_id, is_admin_user
+from security import client_ip, cors_headers_for, rate_limit, rate_limit_response
 from store import get_store, storage_kind
 
 # Configure logging
@@ -82,7 +83,16 @@ if env_any('OPENROUTER_API_KEY', 'openrouter_api_key'):
 
 textract = None
 s3_client = None
-table = get_store()
+
+
+class _LazyStore:
+    """Resolve the durable store on first use so cold starts can report health."""
+
+    def __getattr__(self, name):
+        return getattr(get_store(), name)
+
+
+table = _LazyStore()
 
 if USE_AWS:
     dynamodb = boto3.resource('dynamodb', region_name=REGION)
@@ -210,8 +220,13 @@ def build_vcard(data, version='3.0'):
         lines.append(f'TITLE:{vcard_escape(title)}')
     if email:
         lines.append(f'EMAIL;TYPE=WORK:{vcard_escape(email)}' if version == '3.0' else f'EMAIL;TYPE=work:{email}')
-    if phone:
-        lines.append(f'TEL;TYPE=CELL,VOICE:{vcard_escape(phone)}' if version == '3.0' else f'TEL;TYPE=cell,voice:{phone}')
+    phones = [part.strip() for part in re.split(r'[/|,;]+', phone) if part.strip()] if phone else []
+    for index, number in enumerate(phones):
+        tel_type = 'CELL,VOICE' if index == 0 else 'VOICE'
+        if version == '3.0':
+            lines.append(f'TEL;TYPE={tel_type}:{vcard_escape(number)}')
+        else:
+            lines.append(f'TEL;TYPE={"cell,voice" if index == 0 else "voice"}:{number}')
     if address:
         lines.append(f'ADR;TYPE=WORK:;;{vcard_escape(address)};;;' if version == '3.0' else f'ADR;TYPE=work:;;{vcard_escape(address)};;;')
     if website:
@@ -252,7 +267,8 @@ def vcard_response(data, cors_headers, version='3.0'):
         'headers': {
             **cors_headers,
             'Content-Type': 'text/vcard; charset=utf-8',
-            'Content-Disposition': f'attachment; filename="{filename}"'
+            # inline so mobile browsers open the native Add Contact sheet
+            'Content-Disposition': f'inline; filename="{filename}"',
         },
         'body': content
     }
@@ -287,17 +303,23 @@ def lambda_handler(event, context):
     path = event['path']
     logger.info(f"Handling request: {http_method} {path}")
     
-    # Base CORS headers
-    cors_headers = {
-        'Access-Control-Allow-Origin': '*',
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-        'Access-Control-Allow-Methods': 'POST, GET, PUT, DELETE, OPTIONS',
-        'Content-Type': 'application/json'
-    }
+    cors_headers = cors_headers_for(event)
+
+    if http_method == 'OPTIONS':
+        return {
+            'statusCode': 200,
+            'body': json.dumps({'message': 'CORS preflight'}),
+            'headers': cors_headers,
+        }
 
     if path.startswith('/auth/'):
         return handle_auth(event, path, http_method, cors_headers)
+    if path.startswith('/admin'):
+        return handle_admin(event, path, http_method, cors_headers)
     if path == '/scan' and http_method == 'POST':
+        ok, retry = rate_limit(f'scan:{client_ip(event)}', limit=30, window_sec=3600)
+        if not ok:
+            return rate_limit_response(cors_headers, retry)
         return scan_business_card(event, context, cors_headers)
     elif path == '/network' and http_method == 'GET':
         return get_network_analysis(event, cors_headers)
@@ -323,8 +345,32 @@ def lambda_handler(event, context):
         return save_profile(event, cors_headers)
     elif path.startswith('/profile/') and http_method == 'GET':
         return get_public_profile(event, cors_headers)
+    elif path == '/categorize' and http_method == 'POST':
+        return categorize_network(event, cors_headers)
     elif path == '/chat' and http_method == 'POST':
+        ok, retry = rate_limit(f'chat:{client_ip(event)}', limit=60, window_sec=3600)
+        if not ok:
+            return rate_limit_response(cors_headers, retry)
         return handle_chat_message(event, cors_headers)
+    elif path == '/referrals' and http_method == 'GET':
+        return list_referrals(event, cors_headers)
+    elif path == '/referrals' and http_method == 'POST':
+        ok, retry = rate_limit(f'referral-create:{client_ip(event)}', limit=40, window_sec=3600)
+        if not ok:
+            return rate_limit_response(cors_headers, retry)
+        return create_referral(event, cors_headers)
+    elif path.startswith('/referrals/') and path.endswith('/claim') and http_method == 'POST':
+        ok, retry = rate_limit(f'referral-claim:{client_ip(event)}', limit=30, window_sec=3600)
+        if not ok:
+            return rate_limit_response(cors_headers, retry)
+        return claim_referral(event, cors_headers)
+    elif path.startswith('/referrals/') and http_method == 'GET':
+        ok, retry = rate_limit(f'referral-get:{client_ip(event)}', limit=120, window_sec=3600)
+        if not ok:
+            return rate_limit_response(cors_headers, retry)
+        return get_referral_public(event, cors_headers)
+    elif path.startswith('/referrals/') and http_method == 'PUT':
+        return update_referral_status(event, cors_headers)
     elif path in ('/health', '/api/health') and http_method == 'GET':
         return {
             'statusCode': 200,
@@ -353,6 +399,14 @@ def lambda_handler(event, context):
             'headers': cors_headers
         }
 
+def client_error(status, message, cors_headers):
+    return {
+        'statusCode': status,
+        'body': json.dumps({'error': message}),
+        'headers': cors_headers,
+    }
+
+
 def require_user(event, cors_headers, body=None, params=None):
     user_id, err = identity_from_event(event, body=body, params=params)
     if err:
@@ -362,6 +416,178 @@ def require_user(event, cors_headers, body=None, params=None):
             'headers': cors_headers,
         }
     return user_id, None
+
+
+def require_admin(event, cors_headers, body=None, params=None):
+    user_id, auth_error = require_user(event, cors_headers, body=body, params=params)
+    if auth_error:
+        return None, None, auth_error
+    user = table.get_user_by_id(user_id)
+    if not user or not is_admin_user(user):
+        return None, None, {
+            'statusCode': 403,
+            'body': json.dumps({'error': 'Admin access required'}),
+            'headers': cors_headers,
+        }
+    return user_id, user, None
+
+
+def _admin_tags(value):
+    if isinstance(value, list):
+        return [str(tag).strip() for tag in value if str(tag).strip()]
+    if isinstance(value, str):
+        return [part.strip() for part in value.split(',') if part.strip()]
+    return []
+
+
+def admin_contact_payload(item, owner=None):
+    source = item or {}
+    owner = owner or {}
+    user_id = source.get('userId') or ''
+    card_id = source.get('cardId') or ''
+    has_image = bool(source.get('imageUrl') or source.get('hasImage') or source.get('frontImage'))
+    has_back = bool(source.get('backImageUrl') or source.get('hasBackImage') or source.get('backImage'))
+    return {
+        'userId': user_id,
+        'cardId': card_id,
+        'ownerUsername': owner.get('username') or source.get('ownerUsername') or '',
+        'ownerEmail': owner.get('email') or source.get('ownerEmail') or '',
+        'name': source.get('name') or '',
+        'title': source.get('title') or source.get('jobTitle') or '',
+        'company': source.get('company') or '',
+        'department': source.get('department') or '',
+        'phone': source.get('phone') or '',
+        'email': source.get('email') or '',
+        'website': source.get('website') or '',
+        'address': source.get('address') or '',
+        'industry': source.get('industry') or '',
+        'specialty': source.get('specialty') or '',
+        'notes': source.get('notes') or '',
+        'tags': _admin_tags(source.get('tags')),
+        'followUpDate': source.get('followUpDate') or '',
+        'dateAdded': source.get('dateAdded') or '',
+        'hasImage': has_image,
+        'hasBackImage': has_back,
+    }
+
+
+def _admin_owner_index():
+    owners = {}
+    for user in table.admin_list_users():
+        owners[user.get('id')] = user
+    return owners
+
+
+def _admin_contacts_payload(user_id=None):
+    owners = _admin_owner_index()
+    return [
+        admin_contact_payload(item, owners.get(item.get('userId')))
+        for item in table.admin_list_contacts(user_id)
+    ]
+
+
+def admin_contact_image(event, cors_headers, owner_id, card_id):
+    params = event.get('queryStringParameters') or {}
+    side = (params.get('side') or 'front').lower()
+    if side not in ('front', 'back'):
+        side = 'front'
+    if not owner_id or not card_id:
+        return client_error(400, 'Contact image is required', cors_headers)
+    stored = table.get_card_image(owner_id, card_id, side) if hasattr(table, 'get_card_image') else None
+    if not stored or not stored.get('bytes'):
+        return client_error(404, 'Image not found', cors_headers)
+    return {
+        'statusCode': 200,
+        'headers': {
+            **cors_headers,
+            'Content-Type': stored.get('content_type') or 'image/jpeg',
+            'Cache-Control': 'private, max-age=3600',
+        },
+        'body': base64.b64encode(stored['bytes']).decode('ascii'),
+        'isBase64Encoded': True,
+    }
+
+
+def handle_admin(event, path, http_method, cors_headers):
+    if http_method != 'GET':
+        return client_error(405, 'Method not allowed', cors_headers)
+
+    ok, retry = rate_limit(f'admin:{client_ip(event)}', limit=120, window_sec=3600)
+    if not ok:
+        return rate_limit_response(cors_headers, retry)
+
+    user_id, _admin_user, auth_error = require_admin(event, cors_headers)
+    if auth_error:
+        return auth_error
+
+    try:
+        if path in ('/admin/stats', '/admin/stats/'):
+            return {
+                'statusCode': 200,
+                'body': json.dumps({'stats': table.admin_stats()}),
+                'headers': cors_headers,
+            }
+        if path in ('/admin/users', '/admin/users/'):
+            return {
+                'statusCode': 200,
+                'body': json.dumps({'users': table.admin_list_users()}),
+                'headers': cors_headers,
+            }
+        if path in ('/admin/network', '/admin/network/'):
+            return {
+                'statusCode': 200,
+                'body': json.dumps({'network': table.admin_network_rollup()}),
+                'headers': cors_headers,
+            }
+        if path in ('/admin/contacts', '/admin/contacts/'):
+            return {
+                'statusCode': 200,
+                'body': json.dumps({'contacts': _admin_contacts_payload()}),
+                'headers': cors_headers,
+            }
+        if path in ('/admin/referrals', '/admin/referrals/'):
+            rows = table.admin_list_referrals()
+            return {
+                'statusCode': 200,
+                'body': json.dumps({
+                    'referrals': [public_referral_payload(item, reveal_contact=True) for item in rows],
+                }),
+                'headers': cors_headers,
+            }
+
+        parts = [part for part in path.strip('/').split('/') if part]
+        # /admin/images/{userId}/{cardId}
+        if len(parts) == 4 and parts[0] == 'admin' and parts[1] == 'images':
+            return admin_contact_image(event, cors_headers, parts[2], parts[3])
+        # /admin/users/{userId}/contacts|referrals
+        if len(parts) == 4 and parts[0] == 'admin' and parts[1] == 'users':
+            target_id = parts[2]
+            action = parts[3]
+            if action == 'contacts':
+                return {
+                    'statusCode': 200,
+                    'body': json.dumps({
+                        'userId': target_id,
+                        'contacts': _admin_contacts_payload(target_id),
+                    }),
+                    'headers': cors_headers,
+                }
+            if action == 'referrals':
+                rows = table.admin_list_referrals(target_id)
+                return {
+                    'statusCode': 200,
+                    'body': json.dumps({
+                        'userId': target_id,
+                        'referrals': [
+                            public_referral_payload(item, reveal_contact=True) for item in rows
+                        ],
+                    }),
+                    'headers': cors_headers,
+                }
+        return client_error(404, 'Not Found', cors_headers)
+    except Exception as err:
+        logger.error('Admin handler failed: %s', err)
+        return client_error(500, 'Something went wrong', cors_headers)
 
 
 def persist_scanned_contact(image_bytes_list, raw_texts, user_id):
@@ -442,14 +668,14 @@ def scan_business_card(event, context, cors_headers):
         logger.error(f"KeyError: {str(e)}")
         return {
             'statusCode': 400,
-            'body': json.dumps({'error': f'Missing key: {str(e)}'}),
+            'body': json.dumps({'error': 'Invalid request'}),
             'headers': cors_headers
         }
     except Exception as e:
         logger.error(f"Unexpected error: {str(e)}")
         return {
             'statusCode': 500,
-            'body': json.dumps({'error': str(e)}),
+            'body': json.dumps({'error': 'Something went wrong'}),
             'headers': cors_headers
         }
 
@@ -458,17 +684,161 @@ def extract_raw_text(textract_response):
     return '\n'.join(text_blocks)
 
 
-INDUSTRY_OPTIONS = (
-    'Technology, Healthcare, Finance, Manufacturing, Retail, Education, '
-    'Government, Non-Profit, Media, Transportation, Energy, Agriculture, '
-    'Construction, Hospitality, Legal, Consulting, Real Estate, Telecommunications, Other'
+INDUSTRY_CHOICES = (
+    'Technology', 'Healthcare', 'Finance', 'Manufacturing', 'Retail', 'Education',
+    'Government', 'Non-Profit', 'Media', 'Transportation', 'Energy', 'Agriculture',
+    'Construction', 'Electrical', 'Plumbing', 'HVAC', 'Architecture & Design',
+    'Hospitality', 'Legal', 'Consulting', 'Real Estate', 'Telecommunications',
+    'Automotive', 'Other',
+)
+INDUSTRY_OPTIONS = ', '.join(INDUSTRY_CHOICES)
+INDUSTRY_RULES = (
+    ('Electrical', r'electric|electrician|switchgear|wiring|voltage|power system|\bcontrols?\b|\bplc\b|scada'),
+    ('Plumbing', r'plumb|sanitary|drainage'),
+    ('HVAC', r'hvac|air[\s-]?condition|ventilation|chiller|refrigerat'),
+    ('Architecture & Design', r'architect|interior'),
+    ('Construction', r'construct|builder|contractor|civil|concrete|mason|infrastructure|\bmep\b|site engineer'),
+    ('Real Estate', r'real estate|realtor|property'),
+    ('Healthcare', r'health|hospital|clinic|pharma|medical|doctor|dental'),
+    ('Finance', r'bank|financ|invest|insurance|capital|accountan'),
+    ('Legal', r'\blaw\b|legal|attorney|advocate'),
+    ('Education', r'school|university|college|education|academy'),
+    ('Technology', r'software|technolog|developer|\bit\b|saas|digital|cyber|data'),
+    ('Energy', r'\benergy\b|solar|renewable|utility|\boil\b|\bgas\b'),
+    ('Telecommunications', r'telecom|wireless|broadband'),
+    ('Transportation', r'logistic|transport|shipping|freight|airline|supply chain'),
+    ('Hospitality', r'hotel|hospitality|restaurant|tourism'),
+    ('Retail', r'retail|\bstore\b|ecommerce|\bshop\b'),
+    ('Manufacturing', r'manufactur|factory|industrial'),
+    ('Media', r'\bmedia\b|marketing|advertis|publish'),
+    ('Agriculture', r'agri|farm|crop'),
+    ('Automotive', r'automotive|vehicle|\bmotor\b'),
+    ('Consulting', r'consult'),
+    ('Government', r'government|municipal|ministry'),
+    ('Non-Profit', r'non-?profit|foundation|\bngo\b'),
+)
+ROLE_RULES = (
+    ('Leadership', r'\b(ceo|cto|cfo|coo|founder|owner|partner|president|director|principal|proprietor)\b'),
+    ('Management', r'\b(manager|head|supervisor)\b'),
+    ('Sales', r'\b(sales|business development|account executive)\b'),
+    ('Design', r'\b(design|creative|architect)\b'),
+    ('Engineering', r'\b(engineer|developer)\b'),
+    ('Field work', r'\b(technician|installer|operator|foreman|electrician|plumber)\b'),
+    ('Advisory', r'\b(consult|advisor|analyst)\b'),
+    ('Administration', r'\b(admin|assistant|coordinator|receptionist)\b'),
+    ('Operations', r'\b(operation|procurement|project|logistics)\b'),
+)
+SPECIALTY_RULES = (
+    ('Controls', r'control|automation|\bplc\b|scada'),
+    ('Installation', r'install|wiring|commission'),
+    ('Maintenance', r'maintenance|repair|\bservice\b'),
+    ('Civil works', r'civil|structural|concrete'),
+    ('Project management', r'project manager|project management'),
+    ('Site operations', r'\bsite\b|foreman'),
+    ('Interior', r'interior'),
+    ('Software', r'software|developer|\bsaas\b'),
+    ('Sales', r'\bsales\b|business development'),
+    ('Design', r'\bdesign\b'),
 )
 EMAIL_RE = re.compile(r'[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}', re.I)
 URL_RE = re.compile(r'(https?://[^\s]+|www\.[^\s]+)', re.I)
 PHONE_RE = re.compile(r'(?:\+|00)?\d[\d \t().\-/]{6,}\d')
 CARD_FIELD_KEYS = (
-    'name', 'company', 'department', 'title', 'email', 'phone', 'address', 'website', 'industry'
+    'name', 'company', 'department', 'title', 'email', 'phone', 'address', 'website', 'industry', 'specialty'
 )
+SIDE_LABEL_PREFIX_RE = re.compile(
+    r'^(?:FRONT|BACK)(?:\s+AND\s+BACK)?(?:\s+OF\s+THE\s+SAME\s+BUSINESS\s+CARD)?\s*[:\-–—]?\s*',
+    re.I,
+)
+SIDE_LABEL_ONLY_RE = re.compile(
+    r'^(?:FRONT|BACK|FRONT\s+AND\s+BACK(?:\s+OF\s+THE\s+SAME\s+BUSINESS\s+CARD)?)\s*[:\-–—]?\s*$',
+    re.I,
+)
+TEXT_FIELDS_WITH_SIDE_LABELS = ('name', 'company', 'department', 'title')
+
+
+MARKUP_LINE_RE = re.compile(
+    r'^(?:`{3,}.*|[\{\}\[\]]+|"(?:name|company|department|title|email|phone|address|website|industry|rawText)"\s*:.*)$',
+    re.I,
+)
+RETIRED_OPENROUTER_MODELS = {
+    'google/gemini-2.0-flash-001',
+    'google/gemini-2.0-flash',
+}
+
+
+def looks_like_markup(value):
+    """True for markdown fences and JSON syntax that must not become a contact field."""
+    text = re.sub(r'\s+', ' ', str(value or '')).strip(' -:|')
+    if not text:
+        return False
+    lowered = text.lower()
+    if text.startswith('```') or lowered in ('json', '```json'):
+        return True
+    if text[0] in '{[' or (text.startswith('"') and ':' in text):
+        return True
+    return bool(MARKUP_LINE_RE.match(text))
+
+
+def strip_side_label_prefix(value):
+    """Remove OCR FRONT/BACK labels that leak into contact name/company fields."""
+    text = re.sub(r'\s+', ' ', str(value or '')).strip(' -:|')
+    if not text or looks_like_markup(text):
+        return ''
+    if SIDE_LABEL_ONLY_RE.match(text):
+        return ''
+    cleaned = SIDE_LABEL_PREFIX_RE.sub('', text).strip(' -:|')
+    if looks_like_markup(cleaned):
+        return ''
+    return cleaned or ''
+
+
+def openrouter_models(env_name, default, extras):
+    """Preferred model first, then working fallbacks. Skip models OpenRouter no longer serves."""
+    preferred = (os.environ.get(env_name) or '').strip()
+    seen = []
+    for model in (preferred, default, *extras):
+        model = (model or '').strip()
+        if not model or model in seen or model in RETIRED_OPENROUTER_MODELS:
+            continue
+        seen.append(model)
+    return seen or [default]
+
+
+def openrouter_text_models():
+    return openrouter_models(
+        'OPENROUTER_TEXT_MODEL',
+        'google/gemini-2.5-flash',
+        ('google/gemini-2.5-flash-lite', 'openai/gpt-4o-mini'),
+    )
+
+
+def openrouter_complete(messages, models, **kwargs):
+    last_error = None
+    for model in models:
+        try:
+            completion = openrouter_client.chat.completions.create(
+                model=model,
+                messages=messages,
+                **kwargs,
+            )
+            logger.info('OpenRouter used model %s', model)
+            return completion
+        except Exception as err:
+            last_error = err
+            logger.warning('OpenRouter %s failed: %s', model, err)
+    if last_error:
+        raise last_error
+    raise RuntimeError('No OpenRouter model configured')
+
+
+def scrub_side_labels_from_card(data):
+    if not data:
+        return data
+    for key in TEXT_FIELDS_WITH_SIDE_LABELS:
+        if key in data and data.get(key):
+            data[key] = strip_side_label_prefix(data.get(key))
+    return data
 
 
 def decode_image_payload(image_base64):
@@ -531,6 +901,8 @@ def merge_card_dicts(*sources):
         for key in CARD_FIELD_KEYS:
             current = merged.get(key)
             incoming = source.get(key)
+            if key in TEXT_FIELDS_WITH_SIDE_LABELS and incoming:
+                incoming = strip_side_label_prefix(incoming)
             if key == 'industry':
                 if incoming and incoming != 'Other' and (not current or current == 'Other'):
                     merged[key] = incoming
@@ -542,7 +914,7 @@ def merge_card_dicts(*sources):
                 right_digits = re.sub(r'\D', '', str(incoming))
                 if right_digits and right_digits not in left_digits:
                     merged[key] = f'{current} / {incoming}'
-    return merged
+    return scrub_side_labels_from_card(merged)
 
 
 def public_scan_card(card_data):
@@ -553,7 +925,7 @@ def contact_for_client(card_data):
     """Return contact metadata only — never embed image bytes in API payloads."""
     if not card_data:
         return card_data
-    public_card = dict(card_data)
+    public_card = scrub_side_labels_from_card(dict(card_data))
     for key in (
         'frontImage', 'backImage', 'originalImageUrl', 'originalBackImageUrl',
         'cachedImageUrl', 'imageDataUrl',
@@ -668,10 +1040,13 @@ def card_vision_prompt(image_count):
         'white-on-black, glossy, or split across sides. Read digits carefully: do not swap 8/0/9 or +91/+01. '
         'Keep Indian mobiles as +91 followed by 10 digits. Keep the full address including PIN code and landmark. '
         'Return JSON only with keys: '
-        'name, company, department, title, email, phone, address, website, industry, rawText. '
+        'name, company, department, title, email, phone, address, website, industry, specialty, rawText. '
         'phone may include multiple numbers separated by " / ". '
         f'industry must be one of: {INDUSTRY_OPTIONS}. '
-        'rawText must contain all readable text, with FRONT/BACK labels when both sides are present. '
+        'specialty is a 2 or 3 word subgroup inside that industry, such as Civil works, Controls, '
+        'Installation, Project management, Software, or Sales. Never put a company name in industry or specialty. '
+        'rawText may label sides as FRONT/BACK when both sides are present, but name, company, '
+        'department, and title must never include the words FRONT or BACK. '
         'Leave unknown keys empty. Do not invent details.'
     )
 
@@ -688,18 +1063,12 @@ def extract_card_with_openrouter(image_bytes_list):
             'type': 'image_url',
             'image_url': {'url': f'data:image/jpeg;base64,{encoded}'},
         })
-    preferred = os.environ.get('OPENROUTER_VISION_MODEL') or 'google/gemini-2.5-flash'
-    candidates = [
-        preferred,
-        'google/gemini-2.0-flash-001',
-        'openai/gpt-4o-mini',
-        'qwen/qwen2.5-vl-32b-instruct',
-    ]
-    seen = []
+    candidates = openrouter_models(
+        'OPENROUTER_VISION_MODEL',
+        'google/gemini-2.5-flash',
+        ('google/gemini-2.5-flash-lite', 'openai/gpt-4o-mini', 'qwen/qwen2.5-vl-32b-instruct'),
+    )
     for model in candidates:
-        if not model or model in seen:
-            continue
-        seen.append(model)
         try:
             completion = openrouter_client.chat.completions.create(
                 model=model,
@@ -753,6 +1122,7 @@ def empty_card_data():
         'address': '',
         'website': '',
         'industry': 'Other',
+        'specialty': '',
         'notes': '',
         'tags': [],
         'followUpDate': '',
@@ -799,10 +1169,12 @@ def parse_card_text_locally(raw_text):
     }
     leftover = []
     for line in text.splitlines():
-        stripped = re.sub(r'\s+', ' ', line).strip(' -:|')
+        stripped = strip_side_label_prefix(line)
         if not stripped or stripped.lower() in skip or '@' in stripped:
             continue
         if URL_RE.search(stripped) or PHONE_RE.search(stripped):
+            continue
+        if looks_like_markup(stripped):
             continue
         letters = sum(ch.isalpha() for ch in stripped)
         if letters < 2:
@@ -827,7 +1199,7 @@ def parse_card_text_locally(raw_text):
         address_line = next((line for line in leftover if address_hint.search(line) or re.search(r'\d{1,5}\s+[A-Za-z]', line)), '')
         if address_line and address_line not in (data['name'], data['company'], data['title']):
             data['address'] = address_line[:160]
-    return data
+    return scrub_side_labels_from_card(data)
 
 
 def extract_card_text(image_bytes, client_text='', extra_images=None):
@@ -838,34 +1210,45 @@ def parse_with_deepseek(raw_text):
     prompt = (
         "Extract the following information from the provided business card text. "
         "The text may include FRONT and BACK sides of the same card — merge both sides into one contact. "
-        "Fields: name, company, department, title, email, phone, address, website. "
+        "Fields: name, company, department, title, email, phone, address, website, industry, specialty. "
         "Put every phone/mobile/fax/WhatsApp number into phone, separated by ' / '. "
-        "Additionally, categorize the company's industry from the following list: "
-        f"{INDUSTRY_OPTIONS}. Return the data as a JSON object with these exact keys, including 'industry' "
-        "as the last key. Leave keys empty if not found. Never invent missing values. "
+        "Categorize the card's industry from the following list: "
+        f"{INDUSTRY_OPTIONS}. specialty is a 2 or 3 word subgroup inside that industry "
+        "(Civil works, Controls, Installation, Project management, Software, Sales). "
+        "Never use a company name as the industry or specialty. "
+        "Return the data as a JSON object with these exact keys, including 'industry' and 'specialty'. "
+        "Leave keys empty if not found. Never invent missing values. "
         "Extract only the core company name (e.g., 'AWS' from 'AWS Commercial Sales'). "
-        "For industry categorization, consider both the company name and title. "
+        "For industry categorization, consider the company, title, and department. "
+        "Never put FRONT, BACK, or side labels into name/company/title fields. "
         "Do not include any additional text outside the JSON object."
     )
     if not (raw_text or '').strip():
         return parse_card_text_locally(raw_text)
-    llm_client = openrouter_client if env_any('OPENROUTER_API_KEY', 'openrouter_api_key') else None
-    model = os.environ.get('OPENROUTER_TEXT_MODEL') or 'google/gemini-2.0-flash-001'
-    if llm_client is None:
-        if not os.environ.get('DEEPSEEK_API_KEY'):
-            logger.warning('No OpenRouter or DeepSeek key; using local parser')
+    messages = [
+        {"role": "system", "content": "You are an expert data extraction assistant tasked with parsing raw text from business cards and categorizing industries."},
+        {"role": "user", "content": f"{prompt}\n\nText:\n{raw_text}"},
+    ]
+    if openrouter_client:
+        try:
+            completion = openrouter_complete(messages, openrouter_text_models(), stream=False)
+        except Exception as e:
+            logger.error(f"OpenRouter parse error: {str(e)}")
             return parse_card_text_locally(raw_text)
-        llm_client = client
-        model = 'deepseek-chat'
+    elif os.environ.get('DEEPSEEK_API_KEY'):
+        try:
+            completion = client.chat.completions.create(
+                model='deepseek-chat',
+                messages=messages,
+                stream=False,
+            )
+        except Exception as e:
+            logger.error(f"DeepSeek API error: {str(e)}")
+            return parse_card_text_locally(raw_text)
+    else:
+        logger.warning('No OpenRouter or DeepSeek key; using local parser')
+        return parse_card_text_locally(raw_text)
     try:
-        completion = llm_client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": "You are an expert data extraction assistant tasked with parsing raw text from business cards and categorizing industries."},
-                {"role": "user", "content": f"{prompt}\n\nText:\n{raw_text}"}
-            ],
-            stream=False
-        )
         card_data_str = completion.choices[0].message.content
         cleaned_card_data_str = strip_json_fence(card_data_str)
         try:
@@ -898,7 +1281,7 @@ def get_contacts(event, cors_headers):
         logger.error(f"Error retrieving contacts: {str(e)}")
         return {
             'statusCode': 500,
-            'body': json.dumps({'error': str(e)}),
+            'body': json.dumps({'error': 'Something went wrong'}),
             'headers': cors_headers
         }
 
@@ -970,7 +1353,7 @@ def get_network_analysis(event, cors_headers):
         logger.error(f"Error in network analysis: {str(e)}")
         return {
             'statusCode': 500,
-            'body': json.dumps({'error': str(e)}),
+            'body': json.dumps({'error': 'Something went wrong'}),
             'headers': cors_headers
         }
 
@@ -1002,7 +1385,7 @@ def delete_all_contacts(event, cors_headers):
         logger.error(f"Error deleting all contacts: {str(e)}")
         return {
             'statusCode': 500,
-            'body': json.dumps({'error': str(e)}),
+            'body': json.dumps({'error': 'Something went wrong'}),
             'headers': cors_headers
         }
 
@@ -1027,14 +1410,14 @@ def delete_contact(event, cors_headers):
         logger.error(f"KeyError: {str(e)}")
         return {
             'statusCode': 400,
-            'body': json.dumps({'error': f'Missing key: {str(e)}'}),
+            'body': json.dumps({'error': 'Invalid request'}),
             'headers': cors_headers
         }
     except Exception as e:
         logger.error(f"Error deleting contact: {str(e)}")
         return {
             'statusCode': 500,
-            'body': json.dumps({'error': str(e)}),
+            'body': json.dumps({'error': 'Something went wrong'}),
             'headers': cors_headers
         }
 
@@ -1071,6 +1454,15 @@ def update_contact(event, cors_headers):
             'company': body.get('company', existing_contact.get('company', '')),
             'department': body.get('department', existing_contact.get('department', '')),
             'industry': body.get('industry', existing_contact.get('industry', '')),
+            'specialty': (
+                body.get('specialty', existing_contact.get('specialty', ''))
+                if (
+                    body.get('title', existing_contact.get('title', '')) == existing_contact.get('title', '')
+                    and body.get('company', existing_contact.get('company', '')) == existing_contact.get('company', '')
+                    and body.get('industry', existing_contact.get('industry', '')) == existing_contact.get('industry', '')
+                )
+                else body.get('specialty', '')
+            ),
             'title': body.get('title', existing_contact.get('title', '')),
             'email': body.get('email', existing_contact.get('email', '')),
             'phone': body.get('phone', existing_contact.get('phone', '')),
@@ -1094,6 +1486,8 @@ def update_contact(event, cors_headers):
         for key, value in existing_contact.items():
             if key not in updated_contact:
                 updated_contact[key] = value
+        if not updated_contact.get('specialty'):
+            updated_contact.pop('categorySource', None)
 
         table.put_item(updated_contact)
 
@@ -1109,14 +1503,14 @@ def update_contact(event, cors_headers):
         logger.error(f"KeyError: {str(e)}")
         return {
             'statusCode': 400,
-            'body': json.dumps({'error': f'Missing key: {str(e)}'}),
+            'body': json.dumps({'error': 'Invalid request'}),
             'headers': cors_headers
         }
     except Exception as e:
         logger.error(f"Error updating contact: {str(e)}")
         return {
             'statusCode': 500,
-            'body': json.dumps({'error': str(e)}),
+            'body': json.dumps({'error': 'Something went wrong'}),
             'headers': cors_headers
         }
 
@@ -1255,7 +1649,7 @@ def get_image(event, cors_headers):
         logger.error(f"Error retrieving image: {str(e)}")
         return {
             'statusCode': 500,
-            'body': json.dumps({'error': str(e)}),
+            'body': json.dumps({'error': 'Something went wrong'}),
             'headers': cors_headers
         }
 
@@ -1279,7 +1673,7 @@ def generate_vcard_from_body(event, cors_headers):
         logger.error(f"Error generating vCard from body: {str(e)}")
         return {
             'statusCode': 500,
-            'body': json.dumps({'error': str(e)}),
+            'body': json.dumps({'error': 'Something went wrong'}),
             'headers': cors_headers
         }
 
@@ -1300,7 +1694,7 @@ def get_own_profile(event, cors_headers):
         logger.error(f"Error reading profile: {str(e)}")
         return {
             'statusCode': 500,
-            'body': json.dumps({'error': str(e)}),
+            'body': json.dumps({'error': 'Something went wrong'}),
             'headers': cors_headers
         }
 
@@ -1371,7 +1765,7 @@ def save_profile(event, cors_headers):
         logger.error(f"Error saving profile: {str(e)}")
         return {
             'statusCode': 500,
-            'body': json.dumps({'error': str(e)}),
+            'body': json.dumps({'error': 'Something went wrong'}),
             'headers': cors_headers
         }
 
@@ -1396,7 +1790,7 @@ def get_public_profile(event, cors_headers):
         logger.error(f"Error reading public profile: {str(e)}")
         return {
             'statusCode': 500,
-            'body': json.dumps({'error': str(e)}),
+            'body': json.dumps({'error': 'Something went wrong'}),
             'headers': cors_headers
         }
 
@@ -1417,7 +1811,7 @@ def get_profile_vcard(event, cors_headers):
         logger.error(f"Error generating profile vCard: {str(e)}")
         return {
             'statusCode': 500,
-            'body': json.dumps({'error': str(e)}),
+            'body': json.dumps({'error': 'Something went wrong'}),
             'headers': cors_headers
         }
 
@@ -1454,20 +1848,357 @@ def get_vcard(event, cors_headers):
         logger.error(f"Error generating vCard: {str(e)}")
         return {
             'statusCode': 500,
-            'body': json.dumps({'error': str(e)}),
+            'body': json.dumps({'error': 'Something went wrong'}),
             'headers': cors_headers
         }
 
-def handle_chat_message(event, cors_headers):
-    """Handle chat messages using DeepSeek."""
+def complete_text(messages, max_tokens=900, temperature=0.2):
+    if not env_any('OPENROUTER_API_KEY', 'openrouter_api_key', 'DEEPSEEK_API_KEY'):
+        raise RuntimeError('No language model configured')
+    if openrouter_client:
+        completion = openrouter_complete(
+            messages,
+            openrouter_text_models(),
+            stream=False,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+    else:
+        completion = client.chat.completions.create(
+            model='deepseek-chat',
+            messages=messages,
+            stream=False,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+    return (completion.choices[0].message.content or '').strip()
+
+
+def card_clue_text(contact):
+    tags = contact.get('tags') or []
+    if isinstance(tags, list):
+        tags = ' '.join(str(tag) for tag in tags)
+    return ' '.join(
+        str(contact.get(key) or '')
+        for key in ('company', 'title', 'department', 'notes', 'website', 'industry')
+    ) + ' ' + str(tags)
+
+
+def normalize_industry(value):
+    text = re.sub(r'\s+', ' ', str(value or '')).strip()
+    if not text:
+        return 'Other'
+    lowered = text.lower()
+    if lowered in ('unknown', 'n/a', 'none', 'general'):
+        return 'Other'
+    for choice in INDUSTRY_CHOICES:
+        if lowered == choice.lower():
+            return choice
+    for choice in INDUSTRY_CHOICES:
+        if choice.lower() in lowered:
+            return choice
+    return 'Other'
+
+
+def infer_role(contact):
+    title = f"{contact.get('title') or ''} {contact.get('department') or ''}"
+    for name, pattern in ROLE_RULES:
+        if re.search(pattern, title, re.I):
+            return name
+    return 'General'
+
+
+def infer_specialty(contact):
+    blob = card_clue_text(contact)
+    for name, pattern in SPECIALTY_RULES:
+        if re.search(pattern, blob, re.I):
+            return name
+    return infer_role(contact)
+
+
+def heuristic_category(contact):
+    blob = card_clue_text(contact)
+    industry = ''
+    for name, pattern in INDUSTRY_RULES:
+        if re.search(pattern, blob, re.I):
+            industry = name
+            break
+    if not industry:
+        industry = normalize_industry(contact.get('industry'))
+    return {
+        'industry': industry or 'Other',
+        'specialty': infer_specialty(contact),
+        'role': infer_role(contact),
+    }
+
+
+def clean_specialty(value, contact):
+    text = re.sub(r'\s+', ' ', str(value or '')).strip(' .-')
+    company = re.sub(r'\s+', ' ', str(contact.get('company') or '')).strip()
+    if company and text.lower() == company.lower():
+        text = ''
+    if not text or len(text) < 2:
+        return infer_specialty(contact)
+    words = text.split()
+    if len(words) > 4:
+        text = ' '.join(words[:4])
+    return text[:40]
+
+
+def contact_needs_category(contact):
+    industry = (contact.get('industry') or '').strip()
+    specialty = (contact.get('specialty') or '').strip()
+    source = (contact.get('categorySource') or '').strip()
+    if source == 'ai' and specialty and industry not in ('', 'Other', 'Unknown'):
+        return False
+    return True
+
+
+def categorize_with_model(contacts):
+    assigned = {}
+    for start in range(0, len(contacts), 24):
+        batch = contacts[start:start + 24]
+        lines = []
+        for contact in batch:
+            lines.append(json.dumps({
+                'cardId': contact.get('cardId'),
+                'name': contact.get('name') or '',
+                'title': contact.get('title') or '',
+                'company': contact.get('company') or '',
+                'department': contact.get('department') or '',
+                'notes': re.sub(r'\s+', ' ', str(contact.get('notes') or ''))[:160],
+                'currentIndustry': contact.get('industry') or '',
+            }, ensure_ascii=False))
+        messages = [
+            {
+                'role': 'system',
+                'content': (
+                    'You sort business cards into industries and specialties for a private contact map. '
+                    f'Industry must be exactly one of: {INDUSTRY_OPTIONS}. '
+                    'Specialty is a short subgroup inside that industry, two or three words, such as '
+                    'Civil works, Site operations, Controls, Installation, Project management, Software, Sales, or Design. '
+                    'Never use a company name as the industry or the specialty. Use the company only as a clue. '
+                    'Return JSON only: {"items":[{"cardId":"...","industry":"...","specialty":"..."}]}'
+                ),
+            },
+            {'role': 'user', 'content': 'Cards:\n' + '\n'.join(lines)},
+        ]
+        try:
+            payload = json.loads(strip_json_fence(complete_text(messages, max_tokens=1400, temperature=0)))
+        except Exception as err:
+            logger.warning('Category batch failed: %s', err)
+            continue
+        for item in payload.get('items') or []:
+            if isinstance(item, dict) and item.get('cardId'):
+                assigned[item['cardId']] = item
+    return assigned
+
+
+def categorize_network(event, cors_headers):
+    """Use the language model to label each saved card with an industry and specialty."""
     try:
-        body = json.loads(event['body'])
-        message = body.get('message')
+        body = json.loads(event.get('body') or '{}')
         user_id, auth_error = require_user(event, cors_headers, body=body)
         if auth_error:
             return auth_error
-        contacts = body.get('contacts', [])
+        contacts = [item for item in table.query_by_user(user_id) if not is_profile_record(item)]
+        pending = [contact for contact in contacts if contact_needs_category(contact)]
+        source = 'cached'
+        assigned = {}
+        if pending:
+            source = 'heuristic'
+            if env_any('OPENROUTER_API_KEY', 'openrouter_api_key', 'DEEPSEEK_API_KEY'):
+                assigned = categorize_with_model(pending)
+                if assigned:
+                    source = 'ai'
+            for contact in pending:
+                card_id = contact.get('cardId')
+                guess = heuristic_category(contact)
+                chosen = assigned.get(card_id) or {}
+                contact['industry'] = normalize_industry(chosen.get('industry') or guess['industry'])
+                contact['specialty'] = clean_specialty(chosen.get('specialty') or guess['specialty'], contact)
+                contact['categorySource'] = 'ai' if card_id in assigned else 'heuristic'
+                try:
+                    table.put_item(contact)
+                except Exception as err:
+                    logger.warning('Could not save category for %s: %s', card_id, err)
+        categories = [
+            {
+                'cardId': contact.get('cardId'),
+                'industry': contact.get('industry') or 'Other',
+                'specialty': contact.get('specialty') or '',
+                'categorySource': contact.get('categorySource') or '',
+            }
+            for contact in pending
+        ]
+        return {
+            'statusCode': 200,
+            'body': json.dumps({'source': source, 'categories': categories}),
+            'headers': cors_headers,
+        }
+    except Exception as err:
+        logger.error('Error categorizing network: %s', err)
+        return {
+            'statusCode': 500,
+            'body': json.dumps({'error': 'Something went wrong'}),
+            'headers': cors_headers,
+        }
 
+
+def clip_text(value, limit=220):
+    text = re.sub(r'\s+', ' ', str(value or '')).strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit - 1].rstrip() + '…'
+
+
+def knowledge_line(contact, compact=False):
+    prepared = dict(contact or {})
+    guess = heuristic_category(prepared)
+    if not (prepared.get('industry') or '').strip() or prepared.get('industry') in ('Other', 'Unknown'):
+        if guess['industry'] != 'Other':
+            prepared['industry'] = guess['industry']
+    if not (prepared.get('specialty') or '').strip():
+        prepared['specialty'] = guess['specialty']
+    note_limit = 80 if compact else 220
+    fields = (
+        ('name', 80), ('title', 80), ('company', 90), ('department', 60),
+        ('industry', 40), ('specialty', 40), ('email', 90), ('phone', 80),
+        ('website', 90), ('address', 160), ('notes', note_limit),
+        ('followUpDate', 40), ('dateAdded', 40),
+    )
+    parts = []
+    card_id = clip_text(prepared.get('cardId'), 80)
+    if card_id:
+        parts.append(f'cardId: {card_id}')
+    for key, limit in fields:
+        value = clip_text(prepared.get(key), limit)
+        if value:
+            parts.append(f'{key}: {value}')
+    tags = prepared.get('tags') or []
+    if isinstance(tags, list):
+        tags = ', '.join(str(tag) for tag in tags if tag)
+    tags = clip_text(tags, 80)
+    if tags:
+        parts.append(f'tags: {tags}')
+    return ' | '.join(parts)
+
+
+def merge_chat_cards(stored, client_cards):
+    by_id = {}
+    for contact in stored:
+        card_id = contact.get('cardId')
+        if card_id:
+            by_id[card_id] = dict(contact)
+    for contact in client_cards or []:
+        if not isinstance(contact, dict) or is_profile_record(contact):
+            continue
+        card_id = str(contact.get('cardId') or '').strip()
+        if not card_id:
+            continue
+        current = dict(by_id.get(card_id) or {})
+        for key in (
+            'name', 'title', 'company', 'department', 'industry', 'specialty',
+            'email', 'phone', 'website', 'address', 'notes', 'tags', 'followUpDate', 'dateAdded',
+        ):
+            incoming = contact.get(key)
+            if incoming in (None, '', []):
+                continue
+            if key == 'industry' and str(incoming).strip() in ('Other', 'Unknown'):
+                if not current.get(key) or current.get(key) in ('Other', 'Unknown'):
+                    current[key] = incoming
+                continue
+            if not current.get(key) or key in ('specialty', 'industry', 'notes', 'tags', 'title', 'company', 'name'):
+                current[key] = incoming
+        current['cardId'] = card_id
+        by_id[card_id] = current
+    return list(by_id.values())
+
+
+def profile_knowledge(profile):
+    if not profile:
+        return ''
+    parts = []
+    for key in ('name', 'title', 'company', 'email', 'phone', 'website', 'address', 'bio'):
+        value = clip_text(profile.get(key), 180)
+        if value:
+            parts.append(f'{key}: {value}')
+    return ' | '.join(parts)
+
+
+CHAT_MATCH_LIMIT = 6
+
+
+def parse_chat_payload(raw):
+    text = (raw or '').strip()
+    try:
+        payload = json.loads(strip_json_fence(text))
+    except Exception:
+        return text, []
+    if not isinstance(payload, dict):
+        return text, []
+    reply = str(payload.get('reply') or payload.get('response') or '').strip()
+    raw_ids = payload.get('cardIds')
+    if raw_ids is None:
+        raw_ids = payload.get('matches') or []
+    card_ids = []
+    if isinstance(raw_ids, list):
+        for item in raw_ids:
+            if isinstance(item, dict):
+                value = item.get('cardId') or item.get('id')
+            else:
+                value = item
+            value = str(value or '').strip()
+            if value:
+                card_ids.append(value)
+    if not reply and not card_ids:
+        return text, []
+    return reply or text, card_ids
+
+
+def chat_match_payload(contact):
+    return {
+        'cardId': contact.get('cardId') or '',
+        'name': contact.get('name') or '',
+        'title': contact.get('title') or '',
+        'company': contact.get('company') or '',
+        'phone': contact.get('phone') or '',
+        'email': contact.get('email') or '',
+        'industry': contact.get('industry') or '',
+        'specialty': contact.get('specialty') or '',
+    }
+
+
+def resolve_chat_matches(cards, card_ids):
+    by_id = {}
+    for contact in cards or []:
+        card_id = str(contact.get('cardId') or '').strip()
+        if card_id:
+            by_id[card_id] = contact
+    matches = []
+    seen = set()
+    for raw_id in card_ids or []:
+        card_id = str(raw_id or '').strip()
+        if not card_id or card_id in seen:
+            continue
+        contact = by_id.get(card_id)
+        if not contact:
+            continue
+        seen.add(card_id)
+        matches.append(chat_match_payload(contact))
+        if len(matches) >= CHAT_MATCH_LIMIT:
+            break
+    return matches
+
+
+def handle_chat_message(event, cors_headers):
+    """Answer from the user's saved business cards."""
+    try:
+        body = json.loads(event['body'])
+        message = (body.get('message') or '').strip()
+        user_id, auth_error = require_user(event, cors_headers, body=body)
+        if auth_error:
+            return auth_error
         if not message:
             return {
                 'statusCode': 400,
@@ -1475,60 +2206,398 @@ def handle_chat_message(event, cors_headers):
                 'headers': cors_headers
             }
 
-        # Prepare context from contacts data
-        context = []
-        for contact in contacts:
-            context.append({
-                'name': contact.get('name', ''),
-                'company': contact.get('company', ''),
-                'title': contact.get('title', ''),
-                'industry': contact.get('industry', ''),
-                'email': contact.get('email', ''),
-                'phone': contact.get('phone', ''),
-                'location': contact.get('location', '')
-            })
-
-        prompt = (
-            "You are a helpful assistant that helps users analyze their contact database. "
-            "You have access to the user's contacts and can provide insights, answer questions, "
-            "and help with data analysis. Be concise but informative in your responses. "
-            "Focus on providing actionable insights and specific information from the contact database."
-            "If a user's contact need to be included in your response, always start and end with a double line breaks."
-        )
-
-        if not env_any('OPENROUTER_API_KEY', 'openrouter_api_key', 'DEEPSEEK_API_KEY'):
-            raise Exception('OPENROUTER_API_KEY is not set')
-        chat_client = openrouter_client or client
-        chat_model = (
-            (os.environ.get('OPENROUTER_TEXT_MODEL') or 'google/gemini-2.0-flash-001')
-            if openrouter_client else 'deepseek-chat'
-        )
+        stored = []
+        profile = None
         try:
-            completion = chat_client.chat.completions.create(
-                model=chat_model,
-                messages=[
-                    {"role": "system", "content": prompt},
-                    {"role": "user", "content": f"Here is the user's contact database: {json.dumps(context)}"},
-                    {"role": "user", "content": message}
-                ],
-                stream=False,
-                temperature=0.7,
-                max_tokens=500
-            )
-            assistant_response = completion.choices[0].message.content
+            stored = [item for item in table.query_by_user(user_id) if not is_profile_record(item)]
+            profile = table.get_item(user_id, PROFILE_CARD_ID)
+        except Exception as err:
+            logger.warning('Chat could not load stored cards: %s', err)
 
-            return {
-                'statusCode': 200,
-                'body': json.dumps({'response': assistant_response}),
-                'headers': cors_headers
-            }
-        except Exception as e:
-            raise Exception(f"DeepSeek API error: {str(e)}")
+        cards = merge_chat_cards(stored, body.get('contacts') or [])
+        compact = len(cards) > 60
+        knowledge = []
+        mine = profile_knowledge(profile)
+        if mine:
+            knowledge.append('MY CARD\n' + mine)
+        knowledge.append(f'SAVED CARDS ({len(cards)})')
+        if cards:
+            for index, card in enumerate(cards, 1):
+                knowledge.append(f'{index}. {knowledge_line(card, compact=compact)}')
+        else:
+            knowledge.append('No saved cards yet.')
 
+        system = (
+            'You are Folio, the private assistant for one person\'s saved business cards. '
+            'The card knowledge in this conversation is your only source. '
+            'Answer questions about names, titles, companies, industries, specialties, emails, phones, '
+            'addresses, websites, notes, tags, and dates using that knowledge. '
+            'If the cards do not contain the answer, say you do not have that in the saved cards. '
+            'Never invent a person, phone number, email, or company. '
+            'When you mention a person, include the stored phone and email if they exist. '
+            'Keep the reply clear and compact. '
+            'Return JSON only with this shape: {"reply":"...","cardIds":["..."]}. '
+            'Put cardId values from the saved cards into cardIds when the user asks for a referral, '
+            'who to call, a trade, an industry, or a specific person. '
+            'Leave cardIds empty for summary questions such as which industries appear most. '
+            f'Cite at most {CHAT_MATCH_LIMIT} matching cardIds. Never invent a cardId.'
+        )
+        messages = [
+            {'role': 'system', 'content': system},
+            {'role': 'user', 'content': '\n'.join(knowledge)},
+            {'role': 'user', 'content': message},
+        ]
+        assistant_response = complete_text(messages, max_tokens=1200, temperature=0.2)
+        reply, card_ids = parse_chat_payload(assistant_response)
+        matches = resolve_chat_matches(cards, card_ids)
+        return {
+            'statusCode': 200,
+            'body': json.dumps({'response': reply, 'matches': matches}),
+            'headers': cors_headers
+        }
     except Exception as e:
         logger.error(f"Error handling chat message: {str(e)}")
         return {
             'statusCode': 500,
-            'body': json.dumps({'error': str(e)}),
+            'body': json.dumps({'error': 'Something went wrong'}),
             'headers': cors_headers
+        }
+
+
+def referral_contact_snapshot(contact):
+    source = contact or {}
+    return {
+        'cardId': str(source.get('cardId') or '').strip(),
+        'name': str(source.get('name') or '').strip(),
+        'title': str(source.get('title') or '').strip(),
+        'company': str(source.get('company') or '').strip(),
+        'phone': str(source.get('phone') or '').strip(),
+        'email': str(source.get('email') or '').strip(),
+        'industry': str(source.get('industry') or '').strip(),
+        'specialty': str(source.get('specialty') or '').strip(),
+        'website': str(source.get('website') or '').strip(),
+        'address': str(source.get('address') or '').strip(),
+    }
+
+
+def public_referral_payload(item, viewer_id=None, reveal_contact=False):
+    if not item:
+        return None
+    contact = referral_contact_snapshot(item.get('contact') or {})
+    allowed = {
+        item.get('fromUserId'),
+        item.get('toUserId'),
+    }
+    if reveal_contact or (viewer_id and viewer_id in allowed):
+        safe_contact = contact
+    else:
+        # Secret link shows enough to act; hide phone/email/address until claim.
+        safe_contact = {
+            'cardId': '',
+            'name': contact.get('name') or '',
+            'title': contact.get('title') or '',
+            'company': contact.get('company') or '',
+            'phone': '',
+            'email': '',
+            'industry': contact.get('industry') or '',
+            'specialty': contact.get('specialty') or '',
+            'website': '',
+            'address': '',
+        }
+    return {
+        'id': item.get('id'),
+        'fromUsername': item.get('fromUsername') or '',
+        'toUsername': item.get('toUsername') or '',
+        'forName': item.get('forName') or '',
+        'note': item.get('note') or '',
+        'status': item.get('status') or 'sent',
+        'contact': safe_contact,
+        'createdAt': item.get('createdAt') or '',
+        'openedAt': item.get('openedAt') or '',
+        'savedAt': item.get('savedAt') or '',
+        'closedAt': item.get('closedAt') or '',
+    }
+
+
+def create_referral(event, cors_headers):
+    try:
+        body = json.loads(event.get('body') or '{}')
+        user_id, auth_error = require_user(event, cors_headers, body=body)
+        if auth_error:
+            return auth_error
+
+        note = str(body.get('note') or '').strip()
+        if not note:
+            return {
+                'statusCode': 400,
+                'body': json.dumps({'error': 'Add a short note about this referral'}),
+                'headers': cors_headers,
+            }
+
+        contact = referral_contact_snapshot(body.get('contact') or {})
+        if not (contact.get('name') or contact.get('company') or contact.get('phone') or contact.get('email')):
+            return {
+                'statusCode': 400,
+                'body': json.dumps({'error': 'Pick a contact to refer'}),
+                'headers': cors_headers,
+            }
+
+        card_id = contact.get('cardId')
+        if card_id:
+            stored = table.get_item(user_id, card_id)
+            if stored and not is_profile_record(stored):
+                contact = referral_contact_snapshot(stored)
+
+        sender = table.get_user_by_id(user_id) or {}
+        to_username = str(body.get('toUsername') or '').strip().lstrip('@')
+        to_user = table.get_user_by_username(to_username) if to_username else None
+        if to_username and not to_user:
+            return {
+                'statusCode': 404,
+                'body': json.dumps({'error': 'Folio user not found'}),
+                'headers': cors_headers,
+            }
+        if to_user and to_user.get('id') == user_id:
+            return {
+                'statusCode': 400,
+                'body': json.dumps({'error': 'You cannot refer a contact to yourself'}),
+                'headers': cors_headers,
+            }
+
+        now = datetime.now(timezone.utc).isoformat()
+        referral = {
+            'id': uuid.uuid4().hex,
+            'fromUserId': user_id,
+            'fromUsername': sender.get('username') or '',
+            'toUserId': to_user.get('id') if to_user else '',
+            'toUsername': to_user.get('username') if to_user else '',
+            'forName': str(body.get('forName') or '').strip()[:120],
+            'note': note[:600],
+            'status': 'sent',
+            'contact': contact,
+            'createdAt': now,
+            'openedAt': '',
+            'savedAt': '',
+            'closedAt': '',
+        }
+        saved = table.create_referral(referral)
+        return {
+            'statusCode': 200,
+            'body': json.dumps({
+                'referral': public_referral_payload(saved, viewer_id=user_id, reveal_contact=True),
+            }),
+            'headers': cors_headers,
+        }
+    except Exception as err:
+        logger.error('Create referral failed: %s', err)
+        return {
+            'statusCode': 500,
+            'body': json.dumps({'error': 'Could not create referral'}),
+            'headers': cors_headers,
+        }
+
+
+def list_referrals(event, cors_headers):
+    try:
+        params = event.get('queryStringParameters') or {}
+        user_id, auth_error = require_user(event, cors_headers, params=params)
+        if auth_error:
+            return auth_error
+        listed = table.list_referrals_for_user(user_id)
+        return {
+            'statusCode': 200,
+            'body': json.dumps({
+                'given': [
+                    public_referral_payload(item, viewer_id=user_id, reveal_contact=True)
+                    for item in listed.get('given') or []
+                ],
+                'received': [
+                    public_referral_payload(item, viewer_id=user_id, reveal_contact=True)
+                    for item in listed.get('received') or []
+                ],
+            }),
+            'headers': cors_headers,
+        }
+    except Exception as err:
+        logger.error('List referrals failed: %s', err)
+        return {
+            'statusCode': 500,
+            'body': json.dumps({'error': 'Could not load referrals'}),
+            'headers': cors_headers,
+        }
+
+
+def get_referral_public(event, cors_headers):
+    try:
+        referral_id = (event.get('pathParameters') or {}).get('referralId')
+        if not referral_id:
+            path = event.get('path') or ''
+            referral_id = path.rstrip('/').split('/')[-1]
+        item = table.get_referral(referral_id)
+        if not item:
+            return {
+                'statusCode': 404,
+                'body': json.dumps({'error': 'Referral not found'}),
+                'headers': cors_headers,
+            }
+
+        viewer_id, _ = identity_from_event(event)
+        updates = {}
+        if not item.get('openedAt'):
+            updates['openedAt'] = datetime.now(timezone.utc).isoformat()
+            if item.get('status') == 'sent':
+                updates['status'] = 'opened'
+        if updates:
+            item = table.update_referral(item.get('id'), updates) or item
+
+        return {
+            'statusCode': 200,
+            'body': json.dumps({
+                'referral': public_referral_payload(item, viewer_id=viewer_id),
+            }),
+            'headers': cors_headers,
+        }
+    except Exception as err:
+        logger.error('Get referral failed: %s', err)
+        return {
+            'statusCode': 500,
+            'body': json.dumps({'error': 'Could not load referral'}),
+            'headers': cors_headers,
+        }
+
+
+def claim_referral(event, cors_headers):
+    try:
+        body = json.loads(event.get('body') or '{}')
+        user_id, auth_error = require_user(event, cors_headers, body=body)
+        if auth_error:
+            return auth_error
+
+        path = event.get('path') or ''
+        referral_id = (event.get('pathParameters') or {}).get('referralId')
+        if not referral_id:
+            parts = path.rstrip('/').split('/')
+            referral_id = parts[-2] if len(parts) >= 2 else ''
+        item = table.get_referral(referral_id)
+        if not item:
+            return {
+                'statusCode': 404,
+                'body': json.dumps({'error': 'Referral not found'}),
+                'headers': cors_headers,
+            }
+        if item.get('fromUserId') == user_id:
+            return {
+                'statusCode': 400,
+                'body': json.dumps({'error': 'You already have this contact'}),
+                'headers': cors_headers,
+            }
+        assigned = (item.get('toUserId') or '').strip()
+        if assigned and assigned != user_id:
+            return {
+                'statusCode': 403,
+                'body': json.dumps({'error': 'This referral is assigned to someone else'}),
+                'headers': cors_headers,
+            }
+
+        # Always mint a new card id for the claimer — never reuse the sender's cardId.
+        contact = referral_contact_snapshot(item.get('contact') or {})
+        card_id = uuid.uuid4().hex
+        now = datetime.now(timezone.utc).isoformat()
+        payload = {
+            'userId': user_id,
+            'cardId': card_id,
+            'name': contact.get('name') or '',
+            'title': contact.get('title') or '',
+            'company': contact.get('company') or '',
+            'phone': contact.get('phone') or '',
+            'email': contact.get('email') or '',
+            'industry': contact.get('industry') or '',
+            'specialty': contact.get('specialty') or '',
+            'website': contact.get('website') or '',
+            'address': contact.get('address') or '',
+            'notes': f"Referred by @{item.get('fromUsername') or 'folio'}: {item.get('note') or ''}".strip(),
+            'tags': ['referral'],
+            'dateAdded': now,
+            'sourceReferralId': item.get('id'),
+        }
+        table.put_item(payload)
+        saved_contact = contact_for_client(payload)
+
+        viewer = table.get_user_by_id(user_id) or {}
+        updates = {
+            'toUserId': user_id,
+            'toUsername': viewer.get('username') or item.get('toUsername') or '',
+            'status': 'saved',
+            'savedAt': datetime.now(timezone.utc).isoformat(),
+        }
+        if not item.get('openedAt'):
+            updates['openedAt'] = updates['savedAt']
+        updated = table.update_referral(item.get('id'), updates) or item
+
+        return {
+            'statusCode': 200,
+            'body': json.dumps({
+                'referral': public_referral_payload(updated, viewer_id=user_id, reveal_contact=True),
+                'contact': saved_contact,
+            }),
+            'headers': cors_headers,
+        }
+    except Exception as err:
+        logger.error('Claim referral failed: %s', err)
+        return {
+            'statusCode': 500,
+            'body': json.dumps({'error': 'Could not save referral'}),
+            'headers': cors_headers,
+        }
+
+
+def update_referral_status(event, cors_headers):
+    try:
+        body = json.loads(event.get('body') or '{}')
+        user_id, auth_error = require_user(event, cors_headers, body=body)
+        if auth_error:
+            return auth_error
+
+        path = event.get('path') or ''
+        referral_id = (event.get('pathParameters') or {}).get('referralId')
+        if not referral_id:
+            referral_id = path.rstrip('/').split('/')[-1]
+        item = table.get_referral(referral_id)
+        if not item:
+            return {
+                'statusCode': 404,
+                'body': json.dumps({'error': 'Referral not found'}),
+                'headers': cors_headers,
+            }
+        if user_id not in (item.get('fromUserId'), item.get('toUserId')):
+            return {
+                'statusCode': 403,
+                'body': json.dumps({'error': 'Not allowed'}),
+                'headers': cors_headers,
+            }
+
+        status = str(body.get('status') or '').strip().lower()
+        if status not in ('sent', 'opened', 'saved', 'closed'):
+            return {
+                'statusCode': 400,
+                'body': json.dumps({'error': 'Invalid status'}),
+                'headers': cors_headers,
+            }
+        updates = {'status': status}
+        if status == 'closed':
+            updates['closedAt'] = datetime.now(timezone.utc).isoformat()
+        updated = table.update_referral(item.get('id'), updates) or item
+        return {
+            'statusCode': 200,
+            'body': json.dumps({
+                'referral': public_referral_payload(updated, viewer_id=user_id, reveal_contact=True),
+            }),
+            'headers': cors_headers,
+        }
+    except Exception as err:
+        logger.error('Update referral failed: %s', err)
+        return {
+            'statusCode': 500,
+            'body': json.dumps({'error': 'Could not update referral'}),
+            'headers': cors_headers,
         }

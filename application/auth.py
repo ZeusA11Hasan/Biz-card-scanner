@@ -18,7 +18,7 @@ from store import get_store
 logger = logging.getLogger(__name__)
 
 USERNAME_RE = re.compile(r'^[a-zA-Z0-9._-]{3,32}$')
-TOKEN_HOURS = 90 * 24
+TOKEN_HOURS = 30 * 24
 COOKIE_NAME = 'folio_session'
 GOOGLE_ISSUERS = {'accounts.google.com', 'https://accounts.google.com'}
 
@@ -29,6 +29,14 @@ def jwt_secret():
 
 def auth_enabled():
     return bool(jwt_secret())
+
+
+def insecure_auth_fallback_allowed():
+    """Client-supplied userId is only for local demos — never on Vercel."""
+    if os.environ.get('VERCEL') or os.environ.get('VERCEL_ENV'):
+        return False
+    flag = (os.environ.get('FOLIO_ALLOW_INSECURE_AUTH') or '').strip().lower()
+    return flag in ('1', 'true', 'yes', 'on')
 
 
 def google_client_id():
@@ -177,7 +185,7 @@ def identity_from_event(event, body=None, params=None):
     payload = decode_token(session_token(event))
     if payload and payload.get('sub'):
         return payload['sub'], None
-    if auth_enabled():
+    if auth_enabled() or not insecure_auth_fallback_allowed():
         return None, 'Please sign in'
     body = body or {}
     params = params or event.get('queryStringParameters') or {}
@@ -185,6 +193,20 @@ def identity_from_event(event, body=None, params=None):
     if not user_id:
         return None, 'Please sign in'
     return user_id, None
+
+
+def admin_emails():
+    raw = (os.environ.get('FOLIO_ADMIN_EMAILS') or '').strip()
+    if not raw:
+        return set()
+    return {part.strip().lower() for part in raw.split(',') if part.strip()}
+
+
+def is_admin_user(user):
+    email = (user.get('email') or '').strip().lower()
+    if not email:
+        return False
+    return email in admin_emails()
 
 
 def public_user(user):
@@ -196,6 +218,7 @@ def public_user(user):
         'username': user.get('username'),
         'email': user.get('email') or '',
         'createdAt': created,
+        'admin': is_admin_user(user),
     }
 
 
@@ -207,14 +230,28 @@ def _json_body(event):
     return body if isinstance(body, dict) else None
 
 
-def _google_json(url, headers=None):
-    req = urllib.request.Request(url, headers=headers or {}, method='GET')
+def _google_json(url, headers=None, fields=None):
+    data = None
+    method = 'GET'
+    request_headers = dict(headers or {})
+    if fields is not None:
+        data = urllib.parse.urlencode(fields).encode('utf-8')
+        method = 'POST'
+        request_headers.setdefault('Content-Type', 'application/x-www-form-urlencoded')
+    req = urllib.request.Request(url, data=data, headers=request_headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             payload = json.loads(resp.read().decode('utf-8'))
             return payload if isinstance(payload, dict) else None
     except urllib.error.HTTPError as err:
-        logger.warning('Google auth HTTP %s for %s', err.code, url.split('?', 1)[0])
+        detail = ''
+        try:
+            body = json.loads(err.read().decode('utf-8'))
+            if isinstance(body, dict):
+                detail = body.get('error_description') or body.get('error') or ''
+        except Exception:
+            detail = ''
+        logger.warning('Google auth HTTP %s for %s %s', err.code, url.split('?', 1)[0], detail)
         return None
     except Exception as err:
         logger.warning('Google auth request failed: %s', err)
@@ -239,8 +276,7 @@ def verify_google_id_token(credential):
     client_id = google_client_id()
     if not token or token.count('.') != 2 or not client_id:
         return None, 'Google sign-in failed'
-    url = 'https://oauth2.googleapis.com/tokeninfo?' + urllib.parse.urlencode({'id_token': token})
-    info = _google_json(url)
+    info = _google_json('https://oauth2.googleapis.com/tokeninfo', fields={'id_token': token})
     if not info:
         return None, 'Google sign-in failed'
     if not _audience_matches(info, client_id):
@@ -259,9 +295,7 @@ def verify_google_access_token(access_token):
     client_id = google_client_id()
     if not token or not client_id:
         return None, 'Google sign-in failed'
-    info = _google_json(
-        'https://oauth2.googleapis.com/tokeninfo?' + urllib.parse.urlencode({'access_token': token})
-    )
+    info = _google_json('https://oauth2.googleapis.com/tokeninfo', fields={'access_token': token})
     if not info or not _audience_matches(info, client_id):
         return None, 'Google sign-in failed'
     if int(info.get('exp') or 0) and int(info.get('exp') or 0) < int(time.time()):
@@ -349,8 +383,10 @@ def _validate_credentials(username, password, creating=False):
     secret = password or ''
     if not USERNAME_RE.match(name):
         return None, 'Username must be 3-32 letters, numbers, dots, dashes, or underscores'
-    if len(secret) < 6:
-        return None, 'Password must be at least 6 characters'
+    if len(secret) < 8:
+        return None, 'Password must be at least 8 characters'
+    if creating and secret.lower() == name.lower():
+        return None, 'Password cannot match your username'
     if creating and len(secret) > 128:
         return None, 'Password is too long'
     return name, None
@@ -373,12 +409,25 @@ def register_user(username, password):
 
 
 def login_user(username, password):
-    name, err = _validate_credentials(username, password)
-    if err:
+    raw = (username or '').strip()
+    secret = password or ''
+    if len(secret) < 8:
         return None, 'Check your username and password'
     store = get_store()
-    user = store.get_user_by_username(name)
-    if not user or not verify_password(password, user.get('password_hash') or ''):
+    if '@' in raw:
+        user = store.get_user_by_email(raw.lower())
+    else:
+        name, err = _validate_credentials(raw, secret)
+        if err:
+            return None, 'Check your username and password'
+        user = store.get_user_by_username(name)
+    if not user:
+        return None, 'Check your username and password'
+    if not (user.get('password_hash') or '').strip():
+        if (user.get('google_sub') or '').strip():
+            return None, 'This account uses Google. Choose Continue with Google.'
+        return None, 'Check your username and password'
+    if not verify_password(secret, user.get('password_hash') or ''):
         return None, 'Check your username and password'
     return user, None
 
@@ -401,6 +450,8 @@ def _error_response(status, message, cors_headers):
 
 
 def handle_auth(event, path, method, cors_headers):
+    from security import client_ip, rate_limit, rate_limit_response
+
     if method == 'OPTIONS':
         return {
             'statusCode': 200,
@@ -419,6 +470,11 @@ def handle_auth(event, path, method, cors_headers):
     if not auth_enabled():
         return _error_response(503, 'Auth is not configured', cors_headers)
     try:
+        if path in ('/auth/register', '/auth/login', '/auth/google') and method == 'POST':
+            ip = client_ip(event)
+            ok, retry = rate_limit(f'auth:{path}:{ip}', limit=12, window_sec=900)
+            if not ok:
+                return rate_limit_response(cors_headers, retry)
         if path == '/auth/register' and method == 'POST':
             body = _json_body(event)
             if body is None:

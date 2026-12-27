@@ -254,6 +254,12 @@ public
 .vercel_python_packages/
 tmp/
 
+# local DB dumps (never commit)
+backups/
+
+# supabase CLI local state (project refs / pooler URLs)
+supabase/.temp/
+
 # folder for business card test
 /biz-cards-test/*
 

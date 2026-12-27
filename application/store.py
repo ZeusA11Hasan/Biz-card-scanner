@@ -63,7 +63,12 @@ def postgres_url():
     return ''
 
 
+_kind = None
+
+
 def storage_kind():
+    if _kind:
+        return _kind
     if postgres_url() and psycopg:
         return 'postgres'
     if os.environ.get('BLOB_READ_WRITE_TOKEN') or os.environ.get('FOLIO_BLOB_TOKEN'):
@@ -155,16 +160,19 @@ def _save_file(data):
 
 def _normalize_db(data):
     if not isinstance(data, dict):
-        return {'items': [], 'users': [], 'images': {}}
+        return {'items': [], 'users': [], 'images': {}, 'referrals': []}
     data.setdefault('items', [])
     data.setdefault('users', [])
     data.setdefault('images', {})
+    data.setdefault('referrals', [])
     if not isinstance(data['items'], list):
         data['items'] = []
     if not isinstance(data['users'], list):
         data['users'] = []
     if not isinstance(data['images'], dict):
         data['images'] = {}
+    if not isinstance(data['referrals'], list):
+        data['referrals'] = []
     return data
 
 
@@ -353,6 +361,168 @@ class JsonTable:
                     return dict(updated)
             return None
 
+    def create_referral(self, referral):
+        with _lock:
+            data = _load()
+            payload = dict(referral)
+            data['referrals'].append(payload)
+            _save(data)
+            return dict(payload)
+
+    def get_referral(self, referral_id):
+        key = str(referral_id or '').strip()
+        if not key:
+            return None
+        with _lock:
+            data = _load()
+            for item in data['referrals']:
+                if item.get('id') == key:
+                    return dict(item)
+            return None
+
+    def update_referral(self, referral_id, fields):
+        key = str(referral_id or '').strip()
+        if not key:
+            return None
+        with _lock:
+            data = _load()
+            for idx, item in enumerate(data['referrals']):
+                if item.get('id') != key:
+                    continue
+                updated = dict(item)
+                for field, value in (fields or {}).items():
+                    updated[field] = value
+                data['referrals'][idx] = updated
+                _save(data)
+                return dict(updated)
+            return None
+
+    def list_referrals_for_user(self, user_id):
+        uid = str(user_id or '').strip()
+        given = []
+        received = []
+        with _lock:
+            data = _load()
+            for item in data['referrals']:
+                row = dict(item)
+                if row.get('fromUserId') == uid:
+                    given.append(row)
+                if row.get('toUserId') == uid:
+                    received.append(row)
+        given.sort(key=lambda row: row.get('createdAt') or '', reverse=True)
+        received.sort(key=lambda row: row.get('createdAt') or '', reverse=True)
+        return {'given': given, 'received': received}
+
+    def admin_stats(self):
+        with _lock:
+            data = _load()
+            users = data.get('users') or []
+            contacts = [
+                item for item in (data.get('items') or [])
+                if (item.get('cardId') or '') != '__profile__'
+            ]
+            images = data.get('images') or {}
+            referrals = data.get('referrals') or []
+            image_bytes = 0
+            for row in images.values():
+                raw = row.get('bytes') or ''
+                try:
+                    image_bytes += len(base64.b64decode(raw))
+                except Exception:
+                    pass
+            return {
+                'users': len(users),
+                'contacts': len(contacts),
+                'cardImages': len(images),
+                'imageBytes': image_bytes,
+                'referrals': len(referrals),
+            }
+
+    def admin_list_users(self):
+        with _lock:
+            data = _load()
+            contacts = data.get('items') or []
+            images = data.get('images') or {}
+            referrals = data.get('referrals') or []
+            rows = []
+            for user in data.get('users') or []:
+                uid = user.get('id')
+                contact_count = sum(
+                    1 for item in contacts
+                    if item.get('userId') == uid and (item.get('cardId') or '') != '__profile__'
+                )
+                image_count = sum(1 for key in images if str(key).startswith(f'{uid}:'))
+                given = sum(1 for item in referrals if item.get('fromUserId') == uid)
+                received = sum(1 for item in referrals if item.get('toUserId') == uid)
+                created = user.get('created_at') or user.get('createdAt') or ''
+                if hasattr(created, 'isoformat'):
+                    created = created.isoformat()
+                rows.append({
+                    'id': uid,
+                    'username': user.get('username') or '',
+                    'email': user.get('email') or '',
+                    'createdAt': created,
+                    'contactCount': contact_count,
+                    'imageCount': image_count,
+                    'referralsGiven': given,
+                    'referralsReceived': received,
+                })
+            rows.sort(key=lambda row: row.get('createdAt') or '', reverse=True)
+            return rows
+
+    def admin_list_contacts(self, user_id=None):
+        uid = str(user_id or '').strip()
+        with _lock:
+            data = _load()
+            items = []
+            for item in data.get('items') or []:
+                if (item.get('cardId') or '') == '__profile__':
+                    continue
+                if uid and item.get('userId') != uid:
+                    continue
+                items.append(dict(item))
+            items.sort(key=lambda row: row.get('dateAdded') or '', reverse=True)
+            return items
+
+    def admin_list_referrals(self, user_id=None):
+        uid = str(user_id or '').strip()
+        with _lock:
+            data = _load()
+            rows = []
+            for item in data.get('referrals') or []:
+                row = dict(item)
+                if uid and uid not in (row.get('fromUserId'), row.get('toUserId')):
+                    continue
+                rows.append(row)
+            rows.sort(key=lambda row: row.get('createdAt') or '', reverse=True)
+            return rows
+
+    def admin_network_rollup(self):
+        contacts = self.admin_list_contacts()
+        industries = {}
+        companies = {}
+        for item in contacts:
+            industry = (item.get('industry') or 'Uncategorized').strip() or 'Uncategorized'
+            company = (item.get('company') or '').strip()
+            industries[industry] = industries.get(industry, 0) + 1
+            if company:
+                companies[company] = companies.get(company, 0) + 1
+        top_industries = sorted(
+            [{'name': name, 'count': count} for name, count in industries.items()],
+            key=lambda row: (-row['count'], row['name']),
+        )[:40]
+        top_companies = sorted(
+            [{'name': name, 'count': count} for name, count in companies.items()],
+            key=lambda row: (-row['count'], row['name']),
+        )[:40]
+        return {
+            'totalContacts': len(contacts),
+            'uniqueIndustries': len(industries),
+            'uniqueCompanies': len(companies),
+            'industries': top_industries,
+            'companies': top_companies,
+        }
+
 
 class PostgresTable:
     def __init__(self, url):
@@ -398,6 +568,13 @@ class PostgresTable:
         )
         conn.execute(
             """
+            CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower_key
+            ON users (lower(email))
+            WHERE email IS NOT NULL AND email <> ''
+            """
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS card_images (
                 user_id TEXT NOT NULL,
                 card_id TEXT NOT NULL,
@@ -407,6 +584,71 @@ class PostgresTable:
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 PRIMARY KEY (user_id, card_id, side)
             )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS referrals (
+                id TEXT PRIMARY KEY,
+                from_user_id TEXT NOT NULL,
+                to_user_id TEXT,
+                data JSONB NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS referrals_from_user_idx
+            ON referrals (from_user_id, created_at DESC)
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS referrals_to_user_idx
+            ON referrals (to_user_id, created_at DESC)
+            """
+        )
+        # Defense in depth: PostgREST/Data API must not read Folio tables.
+        # App connects with the database password role (bypasses RLS).
+        conn.execute(
+            """
+            DO $$
+            DECLARE
+                t text;
+                has_anon boolean := EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon');
+                has_auth boolean := EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated');
+            BEGIN
+                FOREACH t IN ARRAY ARRAY['users', 'contacts', 'card_images', 'referrals']
+                LOOP
+                    EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
+                    IF has_anon OR has_auth THEN
+                        IF NOT EXISTS (
+                            SELECT 1 FROM pg_policies
+                            WHERE schemaname = 'public'
+                              AND tablename = t
+                              AND policyname = 'folio_deny_anon_auth'
+                        ) THEN
+                            EXECUTE format(
+                                'CREATE POLICY folio_deny_anon_auth ON %I FOR ALL TO %s USING (false) WITH CHECK (false)',
+                                t,
+                                CASE
+                                    WHEN has_anon AND has_auth THEN 'anon, authenticated'
+                                    WHEN has_anon THEN 'anon'
+                                    ELSE 'authenticated'
+                                END
+                            );
+                        END IF;
+                    END IF;
+                    IF has_anon THEN
+                        EXECUTE format('REVOKE ALL ON TABLE %I FROM anon', t);
+                    END IF;
+                    IF has_auth THEN
+                        EXECUTE format('REVOKE ALL ON TABLE %I FROM authenticated', t);
+                    END IF;
+                END LOOP;
+            END $$;
             """
         )
         conn.commit()
@@ -617,19 +859,260 @@ class PostgresTable:
             conn.commit()
             return self.get_user_by_id(user_id)
 
+    def create_referral(self, referral):
+        payload = dict(referral)
+        with self._connect() as conn:
+            self._ensure(conn)
+            conn.execute(
+                """
+                INSERT INTO referrals (id, from_user_id, to_user_id, data, created_at, updated_at)
+                VALUES (%s, %s, %s, %s, NOW(), NOW())
+                """,
+                (
+                    payload.get('id'),
+                    payload.get('fromUserId'),
+                    payload.get('toUserId') or None,
+                    Jsonb(payload),
+                ),
+            )
+            conn.commit()
+        return self.get_referral(payload.get('id'))
+
+    def get_referral(self, referral_id):
+        key = str(referral_id or '').strip()
+        if not key:
+            return None
+        with self._connect() as conn:
+            self._ensure(conn)
+            row = conn.execute(
+                'SELECT data FROM referrals WHERE id = %s',
+                (key,),
+            ).fetchone()
+            return dict(row['data']) if row and row.get('data') else None
+
+    def update_referral(self, referral_id, fields):
+        key = str(referral_id or '').strip()
+        if not key:
+            return None
+        with self._connect() as conn:
+            self._ensure(conn)
+            row = conn.execute(
+                'SELECT data FROM referrals WHERE id = %s',
+                (key,),
+            ).fetchone()
+            if not row or not row.get('data'):
+                return None
+            updated = dict(row['data'])
+            for field, value in (fields or {}).items():
+                updated[field] = value
+            conn.execute(
+                """
+                UPDATE referrals
+                SET data = %s,
+                    to_user_id = %s,
+                    updated_at = NOW()
+                WHERE id = %s
+                """,
+                (Jsonb(updated), updated.get('toUserId') or None, key),
+            )
+            conn.commit()
+            return updated
+
+    def list_referrals_for_user(self, user_id):
+        uid = str(user_id or '').strip()
+        with self._connect() as conn:
+            self._ensure(conn)
+            given_rows = conn.execute(
+                """
+                SELECT data FROM referrals
+                WHERE from_user_id = %s
+                ORDER BY created_at DESC
+                """,
+                (uid,),
+            ).fetchall()
+            received_rows = conn.execute(
+                """
+                SELECT data FROM referrals
+                WHERE to_user_id = %s
+                ORDER BY created_at DESC
+                """,
+                (uid,),
+            ).fetchall()
+            return {
+                'given': [dict(row['data']) for row in given_rows if row.get('data')],
+                'received': [dict(row['data']) for row in received_rows if row.get('data')],
+            }
+
+    def admin_stats(self):
+        with self._connect() as conn:
+            self._ensure(conn)
+            users = conn.execute('SELECT COUNT(*) AS c FROM users').fetchone()['c']
+            contacts = conn.execute(
+                """
+                SELECT COUNT(*) AS c FROM contacts
+                WHERE card_id <> '__profile__'
+                """
+            ).fetchone()['c']
+            images = conn.execute(
+                'SELECT COUNT(*) AS c, COALESCE(SUM(octet_length(bytes)), 0) AS b FROM card_images'
+            ).fetchone()
+            referrals = conn.execute('SELECT COUNT(*) AS c FROM referrals').fetchone()['c']
+            return {
+                'users': int(users or 0),
+                'contacts': int(contacts or 0),
+                'cardImages': int(images['c'] or 0),
+                'imageBytes': int(images['b'] or 0),
+                'referrals': int(referrals or 0),
+            }
+
+    def admin_list_users(self):
+        with self._connect() as conn:
+            self._ensure(conn)
+            rows = conn.execute(
+                """
+                SELECT
+                    u.id,
+                    u.username,
+                    COALESCE(u.email, '') AS email,
+                    u.created_at,
+                    (
+                        SELECT COUNT(*) FROM contacts c
+                        WHERE c.user_id = u.id AND c.card_id <> '__profile__'
+                    ) AS contact_count,
+                    (
+                        SELECT COUNT(*) FROM card_images i WHERE i.user_id = u.id
+                    ) AS image_count,
+                    (
+                        SELECT COUNT(*) FROM referrals r WHERE r.from_user_id = u.id
+                    ) AS referrals_given,
+                    (
+                        SELECT COUNT(*) FROM referrals r WHERE r.to_user_id = u.id
+                    ) AS referrals_received
+                FROM users u
+                ORDER BY u.created_at DESC NULLS LAST
+                """
+            ).fetchall()
+            out = []
+            for row in rows:
+                created = row.get('created_at') or ''
+                if hasattr(created, 'isoformat'):
+                    created = created.isoformat()
+                out.append({
+                    'id': row.get('id'),
+                    'username': row.get('username') or '',
+                    'email': row.get('email') or '',
+                    'createdAt': created,
+                    'contactCount': int(row.get('contact_count') or 0),
+                    'imageCount': int(row.get('image_count') or 0),
+                    'referralsGiven': int(row.get('referrals_given') or 0),
+                    'referralsReceived': int(row.get('referrals_received') or 0),
+                })
+            return out
+
+    def admin_list_contacts(self, user_id=None):
+        uid = str(user_id or '').strip()
+        with self._connect() as conn:
+            self._ensure(conn)
+            if uid:
+                rows = conn.execute(
+                    """
+                    SELECT data FROM contacts
+                    WHERE user_id = %s AND card_id <> '__profile__'
+                    ORDER BY updated_at DESC
+                    """,
+                    (uid,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT data FROM contacts
+                    WHERE card_id <> '__profile__'
+                    ORDER BY updated_at DESC
+                    """
+                ).fetchall()
+            return [dict(row['data']) for row in rows if row.get('data')]
+
+    def admin_list_referrals(self, user_id=None):
+        uid = str(user_id or '').strip()
+        with self._connect() as conn:
+            self._ensure(conn)
+            if uid:
+                rows = conn.execute(
+                    """
+                    SELECT data FROM referrals
+                    WHERE from_user_id = %s OR to_user_id = %s
+                    ORDER BY created_at DESC
+                    """,
+                    (uid, uid),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT data FROM referrals
+                    ORDER BY created_at DESC
+                    """
+                ).fetchall()
+            return [dict(row['data']) for row in rows if row.get('data')]
+
+    def admin_network_rollup(self):
+        contacts = self.admin_list_contacts()
+        industries = {}
+        companies = {}
+        for item in contacts:
+            industry = (item.get('industry') or 'Uncategorized').strip() or 'Uncategorized'
+            company = (item.get('company') or '').strip()
+            industries[industry] = industries.get(industry, 0) + 1
+            if company:
+                companies[company] = companies.get(company, 0) + 1
+        top_industries = sorted(
+            [{'name': name, 'count': count} for name, count in industries.items()],
+            key=lambda row: (-row['count'], row['name']),
+        )[:40]
+        top_companies = sorted(
+            [{'name': name, 'count': count} for name, count in companies.items()],
+            key=lambda row: (-row['count'], row['name']),
+        )[:40]
+        return {
+            'totalContacts': len(contacts),
+            'uniqueIndustries': len(industries),
+            'uniqueCompanies': len(companies),
+            'industries': top_industries,
+            'companies': top_companies,
+        }
+
+
+def _require_postgres():
+    """Never silently share a JSON/Blob store across tenants in production."""
+    if os.environ.get('VERCEL') or os.environ.get('VERCEL_ENV'):
+        return True
+    flag = (os.environ.get('FOLIO_REQUIRE_POSTGRES') or '1').strip().lower()
+    return flag not in ('0', 'false', 'no', 'off')
+
 
 def get_store():
-    global _store
+    global _store, _kind
     if _store is not None:
         return _store
     url = postgres_url()
     if url and psycopg:
         try:
-            _store = PostgresTable(url)
+            candidate = PostgresTable(url)
+            with candidate._connect() as conn:
+                candidate._ensure(conn)
+            _store = candidate
+            _kind = 'postgres'
             logger.info('Using Postgres contact store')
             return _store
         except Exception as err:
+            if _require_postgres():
+                logger.error('Postgres required but unavailable: %s', err)
+                raise RuntimeError('Database unavailable') from err
             logger.warning('Postgres store unavailable, falling back to JSON: %s', err)
+    elif url and not psycopg and _require_postgres():
+        raise RuntimeError('psycopg is required for Postgres')
+    elif _require_postgres() and not url:
+        raise RuntimeError('DATABASE_URL is required')
     _store = JsonTable()
-    logger.info('Using JSON contact store (%s)', storage_kind())
+    _kind = 'blob' if _blob_token() else 'memory'
+    logger.info('Using JSON contact store (%s)', _kind)
     return _store

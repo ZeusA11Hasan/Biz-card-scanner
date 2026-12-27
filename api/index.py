@@ -21,7 +21,7 @@ app = FastAPI(title='Folio')
 
 API_ROOTS = {
     'api', 'scan', 'contacts', 'network', 'chat', 'images',
-    'vcard', 'profile', 'health', 'auth',
+    'vcard', 'profile', 'health', 'auth', 'categorize', 'referrals', 'admin',
 }
 
 PATH_PARAM_PATTERNS = (
@@ -30,6 +30,10 @@ PATH_PARAM_PATTERNS = (
     re.compile(r'^/images/(?P<cardId>[^/]+)$'),
     re.compile(r'^/vcard/(?P<cardId>[^/]+)$'),
     re.compile(r'^/profile/(?P<slug>[^/]+)$'),
+    re.compile(r'^/referrals/(?P<referralId>[^/]+)/claim$'),
+    re.compile(r'^/referrals/(?P<referralId>[^/]+)$'),
+    re.compile(r'^/admin/users/(?P<userId>[^/]+)/contacts$'),
+    re.compile(r'^/admin/users/(?P<userId>[^/]+)/referrals$'),
 )
 
 
@@ -88,16 +92,36 @@ def to_starlette_response(result: dict) -> Response:
 def health():
     from app import env_any
     from auth import auth_enabled, google_client_id
-    from store import storage_kind
+    from store import get_store, storage_kind
+
+    db_ok = False
+    db_error = ''
+    try:
+        get_store()
+        db_ok = storage_kind() == 'postgres'
+    except Exception as err:
+        db_error = str(err)[:120]
+    kind = storage_kind() if db_ok else ('error' if db_error else storage_kind())
     return {
-        'ok': True,
+        'ok': db_ok and auth_enabled(),
         'service': 'folio',
         'vision': bool(env_any('OPENROUTER_API_KEY', 'openrouter_api_key', 'GEMINI_API_KEY')),
         'parser': bool(env_any('OPENROUTER_API_KEY', 'openrouter_api_key', 'DEEPSEEK_API_KEY')),
-        'db': storage_kind(),
-        'images': 'postgres' if storage_kind() == 'postgres' else 'store',
+        'db': kind,
+        'dbError': db_error or None,
+        'images': 'postgres' if kind == 'postgres' else 'store',
         'auth': auth_enabled(),
         'google': bool(google_client_id()),
+    }
+
+
+@app.get('/api/auth/config')
+@app.get('/auth/config')
+def auth_config():
+    from auth import auth_enabled, google_client_id
+    return {
+        'auth': auth_enabled(),
+        'googleClientId': google_client_id(),
     }
 
 
@@ -107,6 +131,10 @@ async def proxy(request: Request, full_path: str = ''):
     path = normalize_path(request.url.path)
 
     if request.method in ('GET', 'HEAD') and not is_api_path(path):
+        if path.startswith('/r/'):
+            index = resolve_static('/index.html') or resolve_static('/')
+            if index:
+                return FileResponse(index, media_type='text/html')
         static_path = resolve_static(request.url.path)
         if static_path:
             media_type, _ = mimetypes.guess_type(str(static_path))

@@ -1,5 +1,5 @@
 /* Folio PWA service worker — fast shell, offline fallback, cross-platform */
-const SW_VERSION = 'folio-pwa-v24';
+const SW_VERSION = 'folio-pwa-v52';
 const SHELL_CACHE = `${SW_VERSION}-shell`;
 const ASSET_CACHE = `${SW_VERSION}-assets`;
 const RUNTIME_CACHE = `${SW_VERSION}-runtime`;
@@ -28,6 +28,10 @@ const ASSET_URLS = [
   '/assets/mascot-chat.svg',
   '/assets/scan-scene.svg',
   '/assets/ambient.mp4',
+  '/vendor/chart.min.js',
+  '/vendor/d3.v7.min.js',
+  '/vendor/jszip.min.js',
+  '/vendor/qrcode.js',
 ];
 
 self.addEventListener('install', (event) => {
@@ -75,6 +79,7 @@ function isApiRequest(url) {
     url.pathname.includes('/chat') ||
     url.pathname.includes('/network') ||
     url.pathname.includes('/images/') ||
+    url.pathname.includes('/referrals') ||
     url.pathname.includes('/auth')
   );
 }

@@ -23,10 +23,8 @@
     <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
     <link rel="preconnect" href="https://fonts.googleapis.com" crossorigin>
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link rel="dns-prefetch" href="https://d3js.org">
-    <link rel="dns-prefetch" href="https://cdnjs.cloudflare.com">
     <link rel="preconnect" href="https://accounts.google.com" crossorigin>
-    <link rel="preload" href="/styles.css?v=50" as="style">
+    <link rel="preload" href="/styles.css?v=80" as="style">
     <link rel="preload" href="/android-chrome-192x192.png" as="image">
     <style>
       /* Critical boot splash — paints before CSS bundle */
@@ -93,7 +91,7 @@
         }
       })();
     </script>
-    <link href="styles.css?v=50" rel="stylesheet">
+    <link href="/styles.css?v=80" rel="stylesheet">
     <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
 </head>
 <body>
@@ -125,9 +123,13 @@
         </div>
     </div>
 
-    <div id="authLoadingOverlay" class="auth-loading hidden" role="status" aria-live="polite" aria-busy="true">
+    <div id="authLoadingOverlay" class="auth-loading hidden" role="status" aria-live="polite" aria-busy="false" aria-hidden="true">
         <div class="auth-loading__panel">
-            <div class="auth-loading__spinner" aria-hidden="true"></div>
+            <div class="auth-loading__loader" aria-hidden="true">
+                <span class="auth-loading__ring"></span>
+                <span class="auth-loading__ring auth-loading__ring--slow"></span>
+                <span class="auth-loading__mark">F</span>
+            </div>
             <p id="authLoadingTitle" class="auth-loading__title">Signing you in…</p>
             <p id="authLoadingSub" class="auth-loading__sub">Hang tight — this can take a few seconds.</p>
         </div>
@@ -160,6 +162,10 @@
                             <span>My Card</span>
                             <span class="account-menu__item-hint">Digital badge</span>
                         </button>
+                        <button type="button" class="account-menu__item" id="referralsMenuBtn" role="menuitem">
+                            <span>Referrals</span>
+                            <span class="account-menu__item-hint">Given & received</span>
+                        </button>
                         <button type="button" class="account-menu__item hidden" id="installAppBtn" role="menuitem">
                             <span>Install Folio</span>
                             <span class="account-menu__item-hint">Add to home screen</span>
@@ -171,6 +177,25 @@
                 </div>
             </div>
         </header>
+
+        <div id="pwaUpdateBar" class="pwa-update-bar hidden" role="status">
+            <span class="pwa-update-bar__copy">A newer Folio is ready</span>
+            <button type="button" id="pwaRefreshBtn" class="pwa-update-bar__btn">Refresh</button>
+        </div>
+
+        <div id="installBanner" class="install-banner hidden" role="region" aria-label="Install Folio">
+            <img src="/android-chrome-192x192.png" alt="" width="40" height="40" class="install-banner__icon">
+            <div class="install-banner__copy">
+                <strong id="installBannerTitle">Install Folio</strong>
+                <span id="installBannerSub">Add to your phone home screen</span>
+            </div>
+            <button type="button" id="installBannerBtn" class="install-banner__cta">Install</button>
+            <button type="button" id="installBannerDismiss" class="install-banner__dismiss" aria-label="Dismiss">
+                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" width="18" height="18">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/>
+                </svg>
+            </button>
+        </div>
 
         <main class="app-views">
             <!-- Scan -->
@@ -265,7 +290,7 @@
                                         <circle class="scene-spark scene-spark--2" cx="278" cy="118" r="2"/>
                                     </g>
                                 </svg>
-                                <img class="camera-panel__mascot-hidden" src="assets/mascot-idle.svg" alt="" id="scanMascot">
+                                <img class="camera-panel__mascot-hidden" src="/assets/mascot-idle.svg" alt="" id="scanMascot">
                             </div>
                             <p class="camera-panel__idle-title">Ready when you are</p>
                             <p class="camera-panel__idle-sub" id="cameraIdleSub">Fit the visiting card inside the rectangle</p>
@@ -290,7 +315,7 @@
                             </div>
                             <p class="camera-panel__align-hint" id="cameraAlignHint">Fit the card inside the rectangle</p>
                         </div>
-                        <img class="camera-panel__mascot camera-panel__mascot--live" src="assets/mascot-scanning.svg" alt="" id="scanMascotLive">
+                        <img class="camera-panel__mascot camera-panel__mascot--live" src="/assets/mascot-scanning.svg" alt="" id="scanMascotLive">
                         <div class="camera-panel__bar">
                             <button type="button" class="camera-panel__side-btn" id="cameraCloseBtn" aria-label="Close camera">
                                 <svg viewBox="0 0 24 24" fill="none"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
@@ -305,7 +330,6 @@
                     </div>
                 </div>
                 </div>
-                </div>
 
                 <section class="recent-scans hidden" id="recentScans" aria-label="Recent scans">
                     <div class="recent-scans__head">
@@ -314,6 +338,7 @@
                     </div>
                     <div class="recent-scans__grid" id="recentScansGrid"></div>
                 </section>
+                </div>
 
                 <div class="scan-utils" id="dropZone">
                     <input type="file" id="fileUpload" accept="image/*" multiple class="hidden">
@@ -332,7 +357,7 @@
                 <div id="thumbnailGallery" class="thumbnail-container"></div>
 
                 <div id="scanCompleteMessage" class="success-banner hidden">
-                    <img src="assets/mascot-success.svg" alt="">
+                    <img src="/assets/mascot-success.svg" alt="">
                     <div style="flex:1;">
                         <strong>All cards processed</strong>
                         <div>Go to <a href="#" id="goToContacts">My Contacts</a> to review them.</div>
@@ -506,92 +531,142 @@
 
             <!-- Network -->
             <section id="networkContent" class="view-panel hidden">
-                <div class="section-head">
+                <div class="section-head network-assistant-head">
                     <div>
                     <h2>Network</h2>
-                    <p>Companies and how your contacts connect.</p>
+                    <p id="networkLead">Ask who to call, who to refer, or who you saved.</p>
                     </div>
                 </div>
 
-                <div class="metrics-row">
-                    <div class="metric-tile">
-                        <span>Contacts</span>
-                        <strong id="totalContactsCount">0</strong>
-                        <span id="contactsGrowth" class="hidden">+0%</span>
+                <div id="networkAssistant" class="network-assistant">
+                    <div class="network-assistant__bar">
+                        <img src="/assets/mascot-chat.svg" alt="">
+                        <div>
+                            <strong>Folio</strong>
+                            <span>Network assistant</span>
+                        </div>
                     </div>
-                    <div class="metric-tile">
-                        <span>Companies</span>
-                        <strong id="uniqueCompaniesCount">0</strong>
-                        <span id="topIndustry" style="font-size:0.68rem;text-transform:none;letter-spacing:0;margin-top:4px;">—</span>
+                    <div id="networkChatWelcome" class="chat-welcome">
+                        <div class="chat-welcome__stage">
+                            <img src="/assets/mascot-chat.svg" alt="" class="chat-welcome__mascot">
+                            <div class="chat-welcome__bubble">Ask me about your contacts and network</div>
+                        </div>
+                        <div class="chat-suggestions">
+                            <button type="button" class="network-chat-chip" data-prompt="Who should I follow up with?">Follow-ups</button>
+                            <button type="button" class="network-chat-chip" data-prompt="Who can I refer for factory electrical work?">Refer someone</button>
+                            <button type="button" class="network-chat-chip" data-prompt="Who did I save most recently, and how do I reach them?">Recent cards</button>
+                            <button type="button" class="network-chat-chip" data-prompt="List my construction and electrical contacts, with titles and how to reach them.">Trades</button>
+                        </div>
                     </div>
-                    <div class="metric-tile">
-                        <span>Strength</span>
-                        <strong id="connectionStrength">0%</strong>
-                        <span id="connectionTip" class="hidden"></span>
-                    </div>
-                </div>
-
-                <div class="metric-tile" style="margin-bottom:16px;text-align:left;display:flex;justify-content:space-between;align-items:center;">
-                    <div>
-                        <span>Network reach</span>
-                        <strong id="networkReach" style="font-size:1.6rem;">0</strong>
-                    </div>
-                    <span id="reachMetric" style="text-transform:none;letter-spacing:0;">Potential links</span>
-                </div>
-
-                <div class="panel bg-white">
-                    <div class="panel-head">
-                        <h3>Map</h3>
-                        <div style="display:flex;gap:8px;align-items:center;">
-                            <select id="networkViewType" class="form-select" style="min-height:40px;padding:8px 14px;">
-                                <option value="company">By company</option>
-                                <option value="industry">By industry</option>
-                                <option value="location">By location</option>
-                            </select>
-                            <button id="fullscreenNetworkBtn" class="icon-btn" type="button" aria-label="Fullscreen">
-                                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 8V4m0 0h4M4 4l5 5m11-1V4m0 0h-4m4 0l-5 5M4 16v4m0 0h4m-4 0l5-5m11 5v-4m0 4h-4m4 0l-5-5"/>
+                    <div id="networkChatMessages" class="chat-messages" aria-live="polite"></div>
+                    <form id="networkChatForm" class="chat-composer">
+                        <div class="chat-composer__field">
+                            <input type="text" id="networkChatInput" class="chat-composer__input" placeholder="Ask about a contact…" autocomplete="off">
+                            <button type="submit" class="chat-send" id="networkChatSendBtn" aria-label="Send">
+                                <span class="chat-send__glow" aria-hidden="true"></span>
+                                <svg class="chat-send__ico" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                                    <path class="chat-send__wing" d="M4.2 11.2l14.3-6.4c.9-.4 1.8.5 1.3 1.4L14 20.2c-.4.9-1.7.8-2-.2l-2.2-6.3-6.2-1.4c-1-.2-1.1-1.6-.2-2.1z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
+                                    <path class="chat-send__trail" d="M11.8 13.7l3.4-3.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
                                 </svg>
                             </button>
                         </div>
-                    </div>
-                    <div id="networkGraph"></div>
-                    <p style="margin:10px 0 0;color:var(--muted);font-size:0.85rem;">Drag nodes to explore. Hover for details.</p>
+                    </form>
                 </div>
+            </section>
 
-                <div class="panel">
-                    <div class="panel-head"><h3>Insights</h3></div>
-                    <div id="keyInsights" class="insight-list">
-                        <div class="insight-item">
-                            <h4>Diversity</h4>
-                            <p id="diversityScore">Add more contacts to see diversity score</p>
-                        </div>
-                        <div class="insight-item">
-                            <h4>Opportunities</h4>
-                            <p id="connectionOpportunities">Add more contacts to see opportunities</p>
-                        </div>
-                        <div class="insight-item">
-                            <h4>Recommendation</h4>
-                            <p id="networkingRecommendation">Add more contacts for a recommendation</p>
-                        </div>
+            <!-- Referrals -->
+            <section id="referralsContent" class="view-panel hidden">
+                <div class="section-head">
+                    <div>
+                        <h2>Referrals</h2>
+                        <p>BNI-style slips you gave and received.</p>
                     </div>
                 </div>
+                <div class="referrals-tabs" role="tablist">
+                    <button type="button" class="chip-btn is-active" data-ref-tab="received" role="tab" aria-selected="true">Received</button>
+                    <button type="button" class="chip-btn" data-ref-tab="given" role="tab" aria-selected="false">Given</button>
+                </div>
+                <div id="referralsList" class="referrals-list"></div>
+            </section>
 
-                <div class="charts-grid">
-                    <div class="panel">
-                        <div class="panel-head"><h3>Companies</h3></div>
-                        <div id="companyDistributionChart"></div>
-                        <div id="topCompanies" style="margin-top:12px;"></div>
+            <!-- Admin (Gmail allowlist only) -->
+            <section id="adminContent" class="view-panel hidden">
+                <div class="section-head">
+                    <div>
+                        <h2>Admin</h2>
+                        <p>Search every saved contact, filter by category, and open full card details.</p>
                     </div>
-                    <div class="panel">
-                        <div class="panel-head"><h3>Industries</h3></div>
-                        <div id="industryInsightsChart"></div>
-                        <div id="clusterStats" style="margin-top:12px;"></div>
+                </div>
+                <div id="adminStats" class="admin-stats" aria-live="polite"></div>
+
+                <div class="admin-panel admin-contacts-panel">
+                    <div class="admin-contacts-head">
+                        <div>
+                            <h3 class="admin-panel__title">All contacts</h3>
+                            <p id="adminContactsCount" class="hero-sub">Loading contacts…</p>
+                        </div>
+                        <button type="button" id="adminClearFilters" class="chip-btn hidden">Clear filters</button>
+                    </div>
+                    <div class="filters-row admin-filters">
+                        <div class="search-pill">
+                            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/>
+                            </svg>
+                            <input type="search" id="adminContactSearch" class="form-input" placeholder="Search name, company, phone, email, owner…" autocomplete="off">
+                        </div>
+                        <div class="filters-row-scroll">
+                            <select id="adminFilterIndustry" class="form-select" aria-label="Filter by category">
+                                <option value="">All categories</option>
+                            </select>
+                            <select id="adminFilterSpecialty" class="form-select" aria-label="Filter by specialty">
+                                <option value="">All specialties</option>
+                            </select>
+                            <select id="adminFilterUser" class="form-select" aria-label="Filter by user">
+                                <option value="">All users</option>
+                            </select>
+                            <select id="adminSortContacts" class="form-select" aria-label="Sort contacts">
+                                <option value="dateDesc">Newest</option>
+                                <option value="nameAsc">Name (A-Z)</option>
+                                <option value="companyAsc">Company (A-Z)</option>
+                                <option value="ownerAsc">Owner (A-Z)</option>
+                                <option value="dateAsc">Oldest</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="admin-contacts-layout">
+                        <div id="adminContactsList" class="admin-contacts-list" aria-live="polite"></div>
+                        <aside id="adminContactDetail" class="admin-contact-detail hidden" aria-live="polite">
+                            <div class="admin-detail__head">
+                                <h3 id="adminContactDetailTitle">Contact details</h3>
+                                <button type="button" id="adminContactDetailClose" class="chip-btn">Close</button>
+                            </div>
+                            <div id="adminContactDetailBody"></div>
+                        </aside>
                     </div>
                 </div>
 
-                <div id="actionItems" class="hidden">
-                    <div id="customActionItem"></div>
+                <div class="admin-grid">
+                    <div class="admin-panel">
+                        <h3 class="admin-panel__title">Users</h3>
+                        <div class="search-pill admin-user-search">
+                            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/>
+                            </svg>
+                            <input type="search" id="adminUserSearch" class="form-input" placeholder="Search users…" autocomplete="off">
+                        </div>
+                        <div id="adminUsers" class="admin-users"></div>
+                    </div>
+                    <div class="admin-panel">
+                        <h3 class="admin-panel__title">Global network</h3>
+                        <div id="adminNetwork" class="admin-network"></div>
+                    </div>
+                </div>
+                <div id="adminDetail" class="admin-detail hidden">
+                    <div class="admin-detail__head">
+                        <h3 id="adminDetailTitle">User detail</h3>
+                        <button type="button" id="adminDetailClose" class="chip-btn">Close</button>
+                    </div>
+                    <div id="adminDetailBody" class="admin-detail__body"></div>
                 </div>
             </section>
 
@@ -829,16 +904,24 @@
                 </span>
                 <span class="pill-nav__label">Network</span>
             </button>
-            <button id="chatButton" class="pill-nav__item" type="button" aria-label="Chat">
+            <button id="referralsTab" class="pill-nav__item" type="button" aria-label="Referrals">
                 <span class="pill-nav__icon">
                     <svg class="nav-ico" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                        <path class="nav-ico__bubble" d="M6 17.5l-2.2 2.8V8.2A3.2 3.2 0 017 5h10a3.2 3.2 0 013.2 3.2v6.1A3.2 3.2 0 0117 17.5H6z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
-                        <circle class="nav-ico__d1" cx="9" cy="11" r="1" fill="currentColor"/>
-                        <circle class="nav-ico__d2" cx="12" cy="11" r="1" fill="currentColor"/>
-                        <circle class="nav-ico__d3" cx="15" cy="11" r="1" fill="currentColor"/>
+                        <path d="M7 8.5h7.5M7 12h5M7 15.5h4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                        <path d="M15.5 7.5l3.2 3.2-3.2 3.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                        <rect x="3.5" y="4.5" width="12.5" height="15" rx="2.5" stroke="currentColor" stroke-width="1.8"/>
                     </svg>
                 </span>
-                <span class="pill-nav__label">Chat</span>
+                <span class="pill-nav__label">Referrals</span>
+            </button>
+            <button id="adminTab" class="pill-nav__item hidden" type="button" aria-label="Admin">
+                <span class="pill-nav__icon">
+                    <svg class="nav-ico" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                        <path d="M12 3.5l7 3.2v5.1c0 4.2-2.8 7.9-7 9.2-4.2-1.3-7-5-7-9.2V6.7L12 3.5z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+                        <path d="M9.2 12.1l1.8 1.8 3.8-3.8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                </span>
+                <span class="pill-nav__label">Admin</span>
             </button>
         </nav>
 
@@ -848,28 +931,47 @@
                 <div class="sheet-body">
                     <h3 id="signInTitle" style="margin-bottom:8px;">Sign in</h3>
                     <p class="hero-sub" style="margin:0 0 16px;">Create an account so scanned cards stay after you refresh.</p>
-                    <div id="googleSignInWrap" class="google-sign-in hidden">
-                        <div id="googleSignInBtn" class="google-sign-in__slot"></div>
-                        <div class="google-sign-in__divider" role="separator">or</div>
+                    <div id="signInPreparing" class="sign-in-preparing is-active" role="status" aria-live="polite" aria-busy="true">
+                        <div class="sign-in-preparing__spinner" aria-hidden="true"></div>
+                        <p class="sign-in-preparing__title">Preparing sign-in…</p>
+                        <p class="sign-in-preparing__sub">Loading Google and your login options.</p>
                     </div>
-                    <form id="signInForm">
-                        <div class="field">
-                            <label for="username">Username</label>
-                            <input type="text" id="username" class="form-input" placeholder="Username" autocomplete="username" required>
+                    <div id="signInReady" class="sign-in-ready is-building" aria-hidden="true">
+                        <div id="googleSignInWrap" class="google-sign-in hidden">
+                            <div class="google-sign-in__control">
+                                <div class="google-sign-in__face" aria-hidden="true">
+                                    <svg class="google-sign-in__icon" viewBox="0 0 48 48" aria-hidden="true">
+                                        <path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.7 29.3 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 8 3.1l5.7-5.7C34.2 6.1 29.4 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.7-.4-3.5z"/>
+                                        <path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 16 19 12 24 12c3.1 0 5.8 1.2 8 3.1l5.7-5.7C34.2 6.1 29.4 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/>
+                                        <path fill="#4CAF50" d="M24 44c5.2 0 10-2 13.6-5.2l-6.3-5.3C29.2 35.1 26.7 36 24 36c-5.3 0-9.7-3.3-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/>
+                                        <path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.3 4.1-4.2 5.5l6.3 5.3C39.2 37.3 44 32 44 24c0-1.3-.1-2.7-.4-3.5z"/>
+                                    </svg>
+                                    <span>Continue with Google</span>
+                                </div>
+                                <div id="googleSignInBtn" class="google-sign-in__slot"></div>
+                            </div>
+                            <p class="google-sign-in__hint hidden" id="googleSignInHint">If Google says origin_mismatch, add <strong id="googleOriginHint"></strong> as an Authorized JavaScript origin in Google Cloud Console.</p>
+                            <div class="google-sign-in__divider" role="separator">or</div>
                         </div>
-                        <div class="field">
-                            <label for="password">Password</label>
-                            <input type="password" id="password" class="form-input" placeholder="Password" autocomplete="current-password" required>
-                        </div>
-                        <button type="submit" class="btn-luxury" style="margin-top:8px;">
-                            <span class="btn-luxury__disc">
-                                <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14 5l7 7m0 0l-7 7m7-7H3"/></svg>
-                            </span>
-                            <span id="signInSubmitLabel">Continue</span>
-                        </button>
-                    </form>
-                    <button type="button" id="signInModeToggle" class="sign-in-switch">Need an account? Create one</button>
-                    <p id="signInError" class="hidden"></p>
+                        <form id="signInForm">
+                            <div class="field">
+                                <label for="username">Username</label>
+                                <input type="text" id="username" class="form-input" placeholder="Username" autocomplete="username" required>
+                            </div>
+                            <div class="field">
+                                <label for="password">Password</label>
+                                <input type="password" id="password" class="form-input" placeholder="Password" autocomplete="current-password" required>
+                            </div>
+                            <button type="submit" class="btn-luxury" style="margin-top:8px;">
+                                <span class="btn-luxury__disc">
+                                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14 5l7 7m0 0l-7 7m7-7H3"/></svg>
+                                </span>
+                                <span id="signInSubmitLabel">Continue</span>
+                            </button>
+                        </form>
+                        <button type="button" id="signInModeToggle" class="sign-in-switch">Need an account? Create one</button>
+                        <p id="signInError" class="hidden"></p>
+                    </div>
                 </div>
             </div>
         </div>
@@ -940,6 +1042,11 @@
                                 <option value="Energy">Energy</option>
                                 <option value="Agriculture">Agriculture</option>
                                 <option value="Construction">Construction</option>
+                                <option value="Electrical">Electrical</option>
+                                <option value="Plumbing">Plumbing</option>
+                                <option value="HVAC">HVAC</option>
+                                <option value="Architecture & Design">Architecture & Design</option>
+                                <option value="Automotive">Automotive</option>
                                 <option value="Hospitality">Hospitality</option>
                                 <option value="Legal">Legal</option>
                                 <option value="Consulting">Consulting</option>
@@ -1023,52 +1130,6 @@
             <span id="toastMessage">Contact saved successfully!</span>
         </div>
 
-        <div id="chatWindow" class="chat-sheet hidden">
-            <div class="chat-header">
-                <div class="chat-header__persona">
-                    <div class="chat-avatar" aria-hidden="true">
-                        <img src="assets/mascot-chat.svg" alt="" class="chat-avatar__img">
-                        <span class="chat-avatar__pulse"></span>
-                    </div>
-                    <div class="chat-header__text">
-                        <h3>Folio</h3>
-                        <p class="chat-header__status"><span class="chat-status-dot"></span> Network assistant</p>
-                    </div>
-                </div>
-                <button id="closeChat" class="icon-btn" type="button" aria-label="Close chat">
-                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/>
-                    </svg>
-                </button>
-            </div>
-
-            <div id="chatWelcome" class="chat-welcome">
-                <div class="chat-welcome__stage">
-                    <img src="assets/mascot-chat.svg" alt="" class="chat-welcome__mascot" id="chatMascot">
-                    <div class="chat-welcome__bubble">Ask me anything about your network</div>
-                </div>
-                <div class="chat-suggestions">
-                    <button type="button" class="chat-chip" data-prompt="Who did I meet most recently?">Recent contacts</button>
-                    <button type="button" class="chat-chip" data-prompt="Which companies appear most in my network?">Top companies</button>
-                    <button type="button" class="chat-chip" data-prompt="Summarize my network diversity">Diversity</button>
-                </div>
-            </div>
-
-            <div id="chatMessages" class="chat-messages"></div>
-
-            <form id="chatForm" class="chat-composer">
-                <div class="chat-composer__field">
-                    <input type="text" id="chatInput" class="chat-composer__input" placeholder="Ask Folio…" autocomplete="off">
-                    <button type="submit" class="chat-send" id="chatSendBtn" aria-label="Send">
-                        <span class="chat-send__glow" aria-hidden="true"></span>
-                        <svg class="chat-send__ico" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                            <path class="chat-send__wing" d="M4.2 11.2l14.3-6.4c.9-.4 1.8.5 1.3 1.4L14 20.2c-.4.9-1.7.8-2-.2l-2.2-6.3-6.2-1.4c-1-.2-1.1-1.6-.2-2.1z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>
-                            <path class="chat-send__trail" d="M11.8 13.7l3.4-3.8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
-                        </svg>
-                    </button>
-                </div>
-            </form>
-        </div>
     </div>
 
     <!-- Install Folio -->
@@ -1085,34 +1146,38 @@
             <div class="sheet-body">
                 <div class="install-hero">
                     <img src="/android-chrome-192x192.png" alt="" width="72" height="72" class="install-hero__icon">
-                    <p>Add Folio to your home screen for a faster, full-screen experience — works offline with your cached contacts.</p>
+                    <p id="installHeroCopy">Add Folio to your home screen for a faster, full-screen app — camera, cards, and offline cache included.</p>
                 </div>
                 <div id="installAndroidBlock" class="install-block hidden">
                     <button type="button" id="confirmInstallBtn" class="btn-luxury" style="width:100%;">
                         <span class="btn-luxury__disc">
                             <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4"/></svg>
                         </span>
-                        <span>Install app</span>
+                        <span>Install with one tap</span>
                     </button>
+                    <p class="install-hint">Chrome will ask once — then Folio opens like a normal app.</p>
                 </div>
                 <div id="installIosBlock" class="install-block hidden">
+                    <p class="install-hint" style="margin-top:0;">Apple doesn’t allow one-tap install for web apps. Use Safari:</p>
                     <ol class="install-steps">
-                        <li>Tap the <strong>Share</strong> button in Safari</li>
+                        <li>
+                            Tap
+                            <span class="install-share-ico" aria-hidden="true">
+                                <svg viewBox="0 0 24 24" fill="none"><path d="M12 3v11M8.5 6.5L12 3l3.5 3.5M6 13v5.5A2.5 2.5 0 008.5 21h7a2.5 2.5 0 002.5-2.5V13" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                            </span>
+                            <strong>Share</strong> at the bottom of Safari
+                        </li>
                         <li>Scroll and tap <strong>Add to Home Screen</strong></li>
-                        <li>Tap <strong>Add</strong> — Folio opens like a native app</li>
+                        <li>Tap <strong>Add</strong> — Folio opens full-screen like an app</li>
                     </ol>
+                    <p class="install-hint">Open this site in <strong>Safari</strong> (not Chrome/Instagram in-app browsers) for the Add button.</p>
                 </div>
                 <div id="installDesktopBlock" class="install-block hidden">
-                    <p class="install-hint">Use your browser’s install icon in the address bar, or the Install button below when available.</p>
+                    <p class="install-hint">Use your browser’s install icon in the address bar, or tap below when Chrome offers it.</p>
                     <button type="button" id="confirmInstallDesktopBtn" class="btn-secondary" style="width:100%;">Install Folio</button>
                 </div>
             </div>
         </div>
-    </div>
-
-    <div id="pwaUpdateBar" class="pwa-update-bar hidden" role="status">
-        <span>A newer Folio is ready</span>
-        <button type="button" id="pwaRefreshBtn" class="pwa-update-bar__btn">Refresh</button>
     </div>
 
     <div id="saveToPhoneModal" class="modal-overlay hidden" role="dialog" aria-labelledby="saveToPhoneTitle">
@@ -1164,11 +1229,65 @@
         </div>
     </div>
 
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@3.9.1/dist/chart.min.js"></script>
-    <script src="https://d3js.org/d3.v7.min.js"></script>
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/qrcode@1.5.1/build/qrcode.js"></script>
-    <script src="card-crop.js?v=29"></script>
-    <script src="script.js?v=42"></script>
+    <!-- Create referral -->
+    <div id="referModal" class="modal-overlay hidden" role="dialog" aria-labelledby="referTitle">
+        <div class="modal-content sheet">
+            <div class="sheet-header">
+                <h3 id="referTitle">Refer this business</h3>
+                <button type="button" id="closeReferModal" class="icon-btn icon-btn--ghost" aria-label="Close">
+                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/>
+                    </svg>
+                </button>
+            </div>
+            <div class="sheet-body">
+                <p id="referContactSummary" class="refer-summary"></p>
+                <form id="referForm">
+                    <div class="field">
+                        <label for="referForName">For (friend / company)</label>
+                        <input type="text" id="referForName" class="form-input" placeholder="e.g. Rahul / Acme Warehouses" maxlength="120">
+                    </div>
+                    <div class="field">
+                        <label for="referNote">Referral note</label>
+                        <textarea id="referNote" class="form-input" rows="3" required placeholder="Why they should talk — e.g. needs electrician for factory work" maxlength="600"></textarea>
+                    </div>
+                    <div class="field">
+                        <label for="referToUsername">Send inside Folio (optional)</label>
+                        <input type="text" id="referToUsername" class="form-input" placeholder="Folio username" autocomplete="off">
+                    </div>
+                    <p id="referError" class="hidden" style="color:var(--danger);font-size:0.9rem;margin:0 0 8px;"></p>
+                    <div class="refer-actions">
+                        <button type="button" id="referWhatsAppBtn" class="btn-luxury">
+                            <span>WhatsApp</span>
+                        </button>
+                        <button type="button" id="referCopyBtn" class="chip-btn">Copy link</button>
+                        <button type="submit" class="chip-btn" id="referSendInAppBtn">Send in Folio</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <!-- Public / deep-link referral view -->
+    <div id="referralPublicView" class="card-detail hidden" aria-hidden="true">
+        <div class="card-detail__scroll">
+            <div class="card-detail__top">
+                <button type="button" id="closeReferralPublic" class="icon-btn icon-btn--ghost" aria-label="Close">
+                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/>
+                    </svg>
+                </button>
+                <p class="card-detail__kicker">Referral</p>
+            </div>
+            <div id="referralPublicBody" class="sheet-body"></div>
+        </div>
+    </div>
+
+    <script src="/vendor/chart.min.js?v=1"></script>
+    <script src="/vendor/d3.v7.min.js?v=1"></script>
+    <script src="/vendor/jszip.min.js?v=1"></script>
+    <script src="/vendor/qrcode.js?v=1"></script>
+    <script src="/card-crop.js?v=29"></script>
+    <script src="/script.js?v=71"></script>
 </body>
 </html>

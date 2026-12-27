@@ -22,12 +22,20 @@ document.addEventListener('DOMContentLoaded', () => {
     let ignoreDetailPopUntil = 0;
     let phoneSaveSourceContact = null;
     
+    if (typeof Chart !== 'undefined') {
+        Chart.defaults.color = 'rgba(235, 240, 255, 0.78)';
+        Chart.defaults.borderColor = 'rgba(255, 255, 255, 0.08)';
+        if (Chart.defaults.font) {
+            Chart.defaults.font.family = '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif';
+        }
+    }
+
     // Check if Chart.js is available
     if (typeof Chart === 'undefined') {
         console.error('Chart.js is not loaded properly. Loading from CDN...');
         // Try to load Chart.js dynamically
         const chartScript = document.createElement('script');
-        chartScript.src = 'https://cdn.jsdelivr.net/npm/chart.js@3.9.1/dist/chart.min.js';
+        chartScript.src = '/vendor/chart.min.js?v=1';
         chartScript.onload = () => console.log('Chart.js loaded dynamically');
         chartScript.onerror = (e) => console.error('Failed to load Chart.js dynamically', e);
         document.head.appendChild(chartScript);
@@ -350,7 +358,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function exportContactsCsv(contacts) {
-        const cols = ['name', 'title', 'company', 'department', 'industry', 'email', 'phone', 'website', 'address', 'notes', 'tags', 'followUpDate', 'dateAdded'];
+        const cols = ['name', 'title', 'company', 'department', 'industry', 'specialty', 'email', 'phone', 'website', 'address', 'notes', 'tags', 'followUpDate', 'dateAdded'];
         const rows = [cols.join(',')];
         contacts.forEach((c) => {
             rows.push(cols.map((key) => {
@@ -364,9 +372,21 @@ document.addEventListener('DOMContentLoaded', () => {
     const scanTab = document.getElementById('scanTab');
     const contactsTab = document.getElementById('contactsTab');
     const networkTab = document.getElementById('networkTab');
+    const referralsTab = document.getElementById('referralsTab');
+    const adminTab = document.getElementById('adminTab');
     const scanContent = document.getElementById('scanContent');
     const contactsContent = document.getElementById('contactsContent');
     const networkContent = document.getElementById('networkContent');
+    const referralsContent = document.getElementById('referralsContent');
+    const adminContent = document.getElementById('adminContent');
+    let referDraftContact = null;
+    let referralsCache = { given: [], received: [] };
+    let referralsPane = 'received';
+    let isAdminUser = false;
+    let adminUsersCache = [];
+    let adminContactsCache = [];
+    let adminSelectedUserId = null;
+    let adminSelectedContactKey = null;
     const signInModal = document.getElementById('signInModal');
     const signInForm = document.getElementById('signInForm');
     const signInError = document.getElementById('signInError');
@@ -375,6 +395,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const signInModeToggle = document.getElementById('signInModeToggle');
     const googleSignInWrap = document.getElementById('googleSignInWrap');
     const googleSignInBtn = document.getElementById('googleSignInBtn');
+    const signInPreparing = document.getElementById('signInPreparing');
+    const signInReady = document.getElementById('signInReady');
     let signInIsRegister = false;
     let googleSignInSetupPromise = null;
     const signOutBtn = document.getElementById('signOutBtn');
@@ -420,7 +442,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (chatWelcome) chatWelcome.classList.add('is-hidden');
     }
 
-    function addMessage(message, isUser = false) {
+    function addMessage(message, isUser = false, matches = []) {
+        if (!chatMessages) return;
         hideChatWelcome();
         const messageDiv = document.createElement('div');
         messageDiv.className = `chat-row ${isUser ? 'chat-row--user' : 'chat-row--ai'}`;
@@ -428,7 +451,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!isUser) {
             const avatar = document.createElement('div');
             avatar.className = 'chat-row__avatar';
-            avatar.innerHTML = '<img src="assets/mascot-chat.svg" alt="">';
+            avatar.innerHTML = '<img src="/assets/mascot-chat.svg" alt="">';
             messageDiv.appendChild(avatar);
         }
 
@@ -440,30 +463,46 @@ document.addEventListener('DOMContentLoaded', () => {
         } else {
             messageContent.textContent = message;
         }
-        messageDiv.appendChild(messageContent);
+
+        if (!isUser && matches.length) {
+            const cards = renderChatMatches(matches);
+            if (cards.childElementCount) {
+                const stack = document.createElement('div');
+                stack.className = 'chat-row__stack';
+                stack.appendChild(messageContent);
+                stack.appendChild(cards);
+                messageDiv.appendChild(stack);
+            } else {
+                messageDiv.appendChild(messageContent);
+            }
+        } else {
+            messageDiv.appendChild(messageContent);
+        }
         chatMessages.appendChild(messageDiv);
         chatMessages.scrollTop = chatMessages.scrollHeight;
         chatHistory.push({ message, isUser });
     }
 
     function showChat() {
-        chatWindow.classList.remove('hidden');
-        chatButton.classList.add('tab-active');
-        [scanTab, contactsTab, networkTab].forEach(t => t.classList.remove('tab-active'));
-        myCardBtn?.classList.remove('is-active');
-        setNavCurrent(chatButton);
-        if (typeof pulseNavIcon === 'function') pulseNavIcon(chatButton);
-        chatInput.focus();
+        switchToTab('network');
+    }
 
-        if (chatHistory.length === 0 && chatWelcome) {
-            chatWelcome.classList.remove('is-hidden');
-            chatMessages.innerHTML = '';
-        }
+    function clearChatSheetPosition() {
+        if (!chatWindow) return;
+        chatWindow.style.top = '';
+        chatWindow.style.bottom = '';
+        chatWindow.style.height = '';
+        chatWindow.style.maxHeight = '';
+        chatWindow.style.transform = '';
     }
 
     function hideChat() {
-        chatWindow.classList.add('hidden');
-        chatButton.classList.remove('tab-active');
+        chatWindow?.classList.add('hidden');
+        document.body.classList.remove('chat-open');
+        document.body.classList.remove('keyboard-open');
+        clearChatSheetPosition();
+        document.documentElement.style.setProperty('--keyboard-inset', '0px');
+        chatButton?.classList.remove('tab-active');
         if (!scanContent.classList.contains('hidden')) {
             scanTab.classList.add('tab-active');
             setNavCurrent(scanTab);
@@ -479,12 +518,13 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function handleChatMessage(message) {
+        if (!chatMessages) return;
         try {
             const typingDiv = document.createElement('div');
             typingDiv.id = 'aiTypingIndicator';
             typingDiv.className = 'chat-row chat-row--ai';
             typingDiv.innerHTML = `
-                <div class="chat-row__avatar"><img src="assets/mascot-chat.svg" alt=""></div>
+                <div class="chat-row__avatar"><img src="/assets/mascot-chat.svg" alt=""></div>
                 <div class="chat-typing" aria-label="Folio is typing">
                     <span></span><span></span><span></span>
                 </div>
@@ -498,7 +538,23 @@ document.addEventListener('DOMContentLoaded', () => {
                 body: JSON.stringify({
                     message,
                     userId,
-                    contacts: contactsData
+                    contacts: contactsData.map((contact) => ({
+                        cardId: contact.cardId,
+                        name: contact.name || '',
+                        title: contact.title || '',
+                        company: contact.company || '',
+                        department: contact.department || '',
+                        industry: contact.industry || '',
+                        specialty: contact.specialty || '',
+                        email: contact.email || '',
+                        phone: contact.phone || '',
+                        website: contact.website || '',
+                        address: contact.address || '',
+                        notes: contact.notes || '',
+                        tags: contact.tags || [],
+                        followUpDate: contact.followUpDate || '',
+                        dateAdded: contact.dateAdded || ''
+                    }))
                 })
             });
 
@@ -511,7 +567,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const data = await response.json();
             const typingIndicator = document.getElementById('aiTypingIndicator');
             if (typingIndicator) typingIndicator.remove();
-            addMessage(data.response);
+            addMessage(data.response, false, Array.isArray(data.matches) ? data.matches : []);
         } catch (error) {
             const typingIndicator = document.getElementById('aiTypingIndicator');
             if (typingIndicator) typingIndicator.remove();
@@ -521,21 +577,21 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // Chat event listeners
-    chatButton.addEventListener('click', showChat);
-    closeChat.addEventListener('click', hideChat);
+    chatButton?.addEventListener('click', showChat);
+    closeChat?.addEventListener('click', hideChat);
 
     document.querySelectorAll('.chat-chip').forEach(chip => {
         chip.addEventListener('click', () => {
             const prompt = chip.getAttribute('data-prompt');
-            if (!prompt) return;
+            if (!prompt || !chatInput || !chatForm) return;
             chatInput.value = prompt;
             chatForm.requestSubmit();
         });
     });
 
-    chatForm.addEventListener('submit', async (e) => {
+    chatForm?.addEventListener('submit', async (e) => {
         e.preventDefault();
-        const message = chatInput.value.trim();
+        const message = chatInput?.value.trim();
         if (!message) return;
 
         if (chatSendBtn && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
@@ -546,16 +602,299 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         addMessage(message, true);
-        chatInput.value = '';
+        if (chatInput) chatInput.value = '';
         await handleChatMessage(message);
     });
 
     // Close chat on escape key
     document.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape' && !chatWindow.classList.contains('hidden')) {
+        if (e.key === 'Escape' && chatWindow && !chatWindow.classList.contains('hidden')) {
             hideChat();
         }
     });
+
+    const networkChatWelcome = document.getElementById('networkChatWelcome');
+    const networkChatMessages = document.getElementById('networkChatMessages');
+    const networkChatForm = document.getElementById('networkChatForm');
+    const networkChatInput = document.getElementById('networkChatInput');
+    const networkChatSendBtn = document.getElementById('networkChatSendBtn');
+    let networkChatBusy = false;
+
+    function updateNetworkAssistantCopy() {
+        const lead = document.getElementById('networkLead');
+        if (!lead) return;
+        if (!contactsData.length) {
+            lead.textContent = 'Scan a card, then ask who to call or who to refer.';
+        } else {
+            const count = contactsData.length;
+            lead.textContent = `Ask about ${count} saved card${count === 1 ? '' : 's'}.`;
+        }
+        fitNetworkAssistant();
+    }
+
+    function fitNetworkAssistant() {
+        const panel = document.getElementById('networkAssistant');
+        const section = document.getElementById('networkContent');
+        if (!panel || !section || section.classList.contains('hidden')) return;
+        const nav = document.querySelector('.pill-nav');
+        const navRect = nav ? nav.getBoundingClientRect() : null;
+        const sidebar = Boolean(navRect && navRect.height > navRect.width + 40);
+        const limit = sidebar
+            ? window.innerHeight - 16
+            : (navRect ? navRect.top : window.innerHeight);
+        const top = panel.getBoundingClientRect().top;
+        const height = Math.max(320, Math.floor(limit - top - 12));
+        panel.style.height = `${height}px`;
+    }
+
+    function hideNetworkChatWelcome() {
+        networkChatWelcome?.classList.add('is-hidden');
+    }
+
+    function addNetworkChatMessage(message, isUser = false, matches = []) {
+        if (!networkChatMessages) return;
+        hideNetworkChatWelcome();
+        const messageDiv = document.createElement('div');
+        messageDiv.className = `chat-row ${isUser ? 'chat-row--user' : 'chat-row--ai'}`;
+
+        if (!isUser) {
+            const avatar = document.createElement('div');
+            avatar.className = 'chat-row__avatar';
+            avatar.innerHTML = '<img src="/assets/mascot-chat.svg" alt="">';
+            messageDiv.appendChild(avatar);
+        }
+
+        const messageContent = document.createElement('div');
+        messageContent.className = `chat-bubble ${isUser ? 'chat-bubble--user' : 'chat-bubble--ai'}`;
+        if (!isUser) {
+            messageContent.innerHTML = escapeHtml(message).replace(/\n/g, '<br>');
+        } else {
+            messageContent.textContent = message;
+        }
+
+        if (!isUser && matches.length) {
+            const cards = renderChatMatches(matches);
+            if (cards.childElementCount) {
+                const stack = document.createElement('div');
+                stack.className = 'chat-row__stack';
+                stack.appendChild(messageContent);
+                stack.appendChild(cards);
+                messageDiv.appendChild(stack);
+            } else {
+                messageDiv.appendChild(messageContent);
+            }
+        } else {
+            messageDiv.appendChild(messageContent);
+        }
+
+        networkChatMessages.appendChild(messageDiv);
+        networkChatMessages.scrollTop = networkChatMessages.scrollHeight;
+    }
+
+    function chatContactPayload() {
+        return contactsData.map((contact) => ({
+            cardId: contact.cardId,
+            name: contact.name || '',
+            title: contact.title || '',
+            company: contact.company || '',
+            department: contact.department || '',
+            industry: contact.industry || '',
+            specialty: contact.specialty || '',
+            email: contact.email || '',
+            phone: contact.phone || '',
+            website: contact.website || '',
+            address: contact.address || '',
+            notes: contact.notes || '',
+            tags: contact.tags || [],
+            followUpDate: contact.followUpDate || '',
+            dateAdded: contact.dateAdded || ''
+        }));
+    }
+
+    async function handleNetworkChatMessage(message) {
+        if (!networkChatMessages) return;
+        const typingDiv = document.createElement('div');
+        typingDiv.id = 'networkAiTypingIndicator';
+        typingDiv.className = 'chat-row chat-row--ai';
+        typingDiv.innerHTML = `
+            <div class="chat-row__avatar"><img src="/assets/mascot-chat.svg" alt=""></div>
+            <div class="chat-typing" aria-label="Folio is typing">
+                <span></span><span></span><span></span>
+            </div>
+        `;
+        networkChatMessages.appendChild(typingDiv);
+        networkChatMessages.scrollTop = networkChatMessages.scrollHeight;
+
+        try {
+            const response = await fetch(`${API_URL}/chat`, {
+                method: 'POST',
+                headers: authHeaders(),
+                body: JSON.stringify({
+                    message,
+                    userId,
+                    contacts: chatContactPayload()
+                })
+            });
+
+            document.getElementById('networkAiTypingIndicator')?.remove();
+            if (!response.ok) throw new Error('Failed to get response from chat service');
+
+            const data = await response.json();
+            addNetworkChatMessage(data.response || 'I could not answer that from your saved cards.', false, Array.isArray(data.matches) ? data.matches : []);
+        } catch (error) {
+            document.getElementById('networkAiTypingIndicator')?.remove();
+            console.error('Error handling network chat message:', error);
+            addNetworkChatMessage('I could not reach the assistant just now. Please try again.');
+        }
+    }
+
+    async function submitNetworkChat(message) {
+        const text = (message || '').trim();
+        if (!text || networkChatBusy) return;
+        networkChatBusy = true;
+        if (networkChatSendBtn) networkChatSendBtn.disabled = true;
+
+        if (networkChatSendBtn && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+            networkChatSendBtn.classList.remove('is-sending');
+            void networkChatSendBtn.offsetWidth;
+            networkChatSendBtn.classList.add('is-sending');
+            window.setTimeout(() => networkChatSendBtn.classList.remove('is-sending'), 560);
+        }
+
+        addNetworkChatMessage(text, true);
+        if (networkChatInput) networkChatInput.value = '';
+        try {
+            await handleNetworkChatMessage(text);
+        } finally {
+            networkChatBusy = false;
+            if (networkChatSendBtn) networkChatSendBtn.disabled = false;
+            networkChatInput?.focus();
+        }
+    }
+
+    document.querySelectorAll('.network-chat-chip').forEach((chip) => {
+        chip.addEventListener('click', () => {
+            const prompt = chip.getAttribute('data-prompt');
+            if (prompt) submitNetworkChat(prompt);
+        });
+    });
+
+    networkChatForm?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        await submitNetworkChat(networkChatInput?.value || '');
+    });
+
+    // Keep chat above the soft keyboard; hide dock while typing on mobile
+    (function setupKeyboardNavHide() {
+        const KEYBOARD_GAP = 80;
+        const root = document.documentElement;
+        let focusedEditable = false;
+        let baselineHeight = window.visualViewport
+            ? window.visualViewport.height
+            : window.innerHeight;
+
+        function isEditable(el) {
+            if (!el || el === document.body) return false;
+            const tag = el.tagName;
+            if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+                if (tag === 'INPUT') {
+                    const type = (el.type || '').toLowerCase();
+                    if (['button', 'checkbox', 'radio', 'submit', 'reset', 'file', 'hidden', 'range', 'color'].includes(type)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            return !!el.isContentEditable;
+        }
+
+        function isMobileNav() {
+            return window.matchMedia('(max-width: 767px)').matches;
+        }
+
+        function pinChatToVisualViewport(vv, keyboardInset) {
+            if (!chatWindow || chatWindow.classList.contains('hidden') || !isMobileNav()) {
+                clearChatSheetPosition();
+                return;
+            }
+
+            // Pin the sheet inside the visible viewport so the composer stays above the keyboard
+            const top = Math.round((vv?.offsetTop || 0) + 8);
+            const height = Math.round(Math.max(220, (vv?.height || window.innerHeight) - 16));
+            chatWindow.style.top = `${top}px`;
+            chatWindow.style.bottom = 'auto';
+            chatWindow.style.height = `${height}px`;
+            chatWindow.style.maxHeight = `${height}px`;
+            chatWindow.style.transform = 'translateX(-50%)';
+            root.style.setProperty('--keyboard-inset', `${Math.round(keyboardInset)}px`);
+            root.style.setProperty('--vv-height', `${Math.round(vv?.height || window.innerHeight)}px`);
+        }
+
+        function syncViewportInsets() {
+            const vv = window.visualViewport;
+            const vvHeight = vv ? vv.height : window.innerHeight;
+            const vvOffsetTop = vv ? vv.offsetTop : 0;
+            // Use baseline (keyboard-closed) height — innerHeight often shrinks with the keyboard on iOS
+            const keyboardInset = Math.max(0, baselineHeight - vvHeight - vvOffsetTop);
+
+            root.style.setProperty('--vv-height', `${Math.round(vvHeight)}px`);
+            root.style.setProperty('--keyboard-inset', `${Math.round(keyboardInset)}px`);
+
+            const open = focusedEditable && keyboardInset > KEYBOARD_GAP;
+            document.body.classList.toggle('keyboard-open', open);
+
+            if (open && document.body.classList.contains('chat-open')) {
+                pinChatToVisualViewport(vv, keyboardInset);
+            } else if (document.body.classList.contains('chat-open') && isMobileNav()) {
+                // Chat open, keyboard closed — restore CSS-driven layout
+                clearChatSheetPosition();
+            } else if (!document.body.classList.contains('chat-open')) {
+                clearChatSheetPosition();
+            }
+        }
+
+        function refreshBaseline() {
+            if (document.body.classList.contains('keyboard-open')) return;
+            baselineHeight = window.visualViewport
+                ? window.visualViewport.height
+                : window.innerHeight;
+        }
+
+        document.addEventListener('focusin', (e) => {
+            if (!isEditable(e.target)) return;
+            focusedEditable = true;
+            syncViewportInsets();
+            requestAnimationFrame(() => setTimeout(syncViewportInsets, 120));
+            setTimeout(syncViewportInsets, 350);
+        });
+
+        document.addEventListener('focusout', () => {
+            setTimeout(() => {
+                focusedEditable = isEditable(document.activeElement);
+                syncViewportInsets();
+                if (!focusedEditable) {
+                    root.style.setProperty('--keyboard-inset', '0px');
+                    clearChatSheetPosition();
+                    document.body.classList.remove('keyboard-open');
+                    refreshBaseline();
+                }
+            }, 0);
+        });
+
+        if (window.visualViewport) {
+            window.visualViewport.addEventListener('resize', () => {
+                syncViewportInsets();
+                refreshBaseline();
+            });
+            window.visualViewport.addEventListener('scroll', syncViewportInsets);
+        }
+        window.addEventListener('resize', () => {
+            syncViewportInsets();
+            refreshBaseline();
+        });
+
+        syncViewportInsets();
+    })();
 
     // Debug: Log all critical elements
     console.log('DOM Elements:', {
@@ -608,7 +947,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const mascot = document.getElementById('scanMascot');
         const mascotLive = document.getElementById('scanMascotLive');
         if (shimmer) shimmer.classList.toggle('is-active', !!active);
-        const src = active ? 'assets/mascot-scanning.svg' : 'assets/mascot-idle.svg';
+        const src = active ? '/assets/mascot-scanning.svg' : '/assets/mascot-idle.svg';
         if (mascot) mascot.src = src;
         if (mascotLive) mascotLive.src = src;
     }
@@ -647,8 +986,8 @@ document.addEventListener('DOMContentLoaded', () => {
         setTimeout(() => burst.remove(), 1000);
         const mascot = document.getElementById('scanMascot');
         const mascotLive = document.getElementById('scanMascotLive');
-        if (mascot) mascot.src = 'assets/mascot-success.svg';
-        if (mascotLive) mascotLive.src = 'assets/mascot-success.svg';
+        if (mascot) mascot.src = '/assets/mascot-success.svg';
+        if (mascotLive) mascotLive.src = '/assets/mascot-success.svg';
     }
 
     // Authentication Functions
@@ -725,12 +1064,28 @@ document.addEventListener('DOMContentLoaded', () => {
         const subEl = document.getElementById('authLoadingSub');
         if (titleEl && title) titleEl.textContent = title;
         if (subEl && subtitle) subEl.textContent = subtitle;
-        overlay?.classList.remove('hidden');
+        // Keep only one auth surface visible — never stack loading on the sign-in sheet.
+        signInModal?.classList.add('hidden');
+        if (overlay) {
+            overlay.classList.remove('hidden');
+            overlay.setAttribute('aria-busy', 'true');
+            overlay.setAttribute('aria-hidden', 'false');
+        }
         document.body.style.overflow = 'hidden';
     }
 
-    function hideAuthLoading() {
-        document.getElementById('authLoadingOverlay')?.classList.add('hidden');
+    function hideAuthLoading(restoreSignIn = false) {
+        const overlay = document.getElementById('authLoadingOverlay');
+        if (overlay) {
+            overlay.classList.add('hidden');
+            overlay.setAttribute('aria-busy', 'false');
+            overlay.setAttribute('aria-hidden', 'true');
+        }
+        if (restoreSignIn && !userId) {
+            signInModal?.classList.remove('hidden');
+            document.body.style.overflow = 'hidden';
+            return;
+        }
         if (signInModal?.classList.contains('hidden')) {
             document.body.style.overflow = '';
         }
@@ -747,8 +1102,10 @@ document.addEventListener('DOMContentLoaded', () => {
         if (token) setAuthToken(token);
         userId = user?.id || null;
         window.userId = userId;
+        isAdminUser = Boolean(user?.admin);
         if (user?.id) cacheAuthUser(user);
         updateHeaderAuth(user);
+        updateAdminNavVisibility();
     }
 
     function clearAuthSession() {
@@ -756,10 +1113,26 @@ document.addEventListener('DOMContentLoaded', () => {
         cacheAuthUser(null);
         userId = null;
         window.userId = null;
+        isAdminUser = false;
         contactsData = [];
         updateRecentScans();
         updateHeaderAuth(null);
         closeAccountMenu();
+        updateAdminNavVisibility();
+        adminSelectedUserId = null;
+        adminSelectedContactKey = null;
+        adminContactsCache = [];
+        adminUsersCache = [];
+    }
+
+    function updateAdminNavVisibility() {
+        if (!adminTab) return;
+        adminTab.classList.toggle('hidden', !isAdminUser);
+        if (!isAdminUser) {
+            adminTab.classList.remove('tab-active');
+            adminContent?.classList.add('hidden');
+            document.getElementById('adminDetail')?.classList.add('hidden');
+        }
     }
 
     function accountLabel(user) {
@@ -863,16 +1236,57 @@ document.addEventListener('DOMContentLoaded', () => {
         signInError?.classList.add('hidden');
     }
 
+    function setSignInPreparing(preparing) {
+        const busy = Boolean(preparing);
+        signInPreparing?.classList.toggle('is-active', busy);
+        signInPreparing?.setAttribute('aria-busy', busy ? 'true' : 'false');
+        signInPreparing?.setAttribute('aria-hidden', busy ? 'false' : 'true');
+        signInReady?.classList.toggle('is-building', busy);
+        signInReady?.setAttribute('aria-hidden', busy ? 'true' : 'false');
+        if (busy) signInError?.classList.add('hidden');
+    }
+
+    function waitForGoogleButton(timeoutMs = 4500) {
+        return new Promise((resolve) => {
+            if (!googleSignInBtn) {
+                resolve(false);
+                return;
+            }
+            const ready = () => Boolean(
+                googleSignInBtn.querySelector('iframe, div[role="button"], span[role="button"]')
+            );
+            if (ready()) {
+                resolve(true);
+                return;
+            }
+            const observer = new MutationObserver(() => {
+                if (ready()) {
+                    observer.disconnect();
+                    resolve(true);
+                }
+            });
+            observer.observe(googleSignInBtn, { childList: true, subtree: true });
+            window.setTimeout(() => {
+                observer.disconnect();
+                resolve(ready());
+            }, timeoutMs);
+        });
+    }
+
     function showSignInModal() {
         setSignInMode(false);
         hideAuthLoading();
+        setSignInPreparing(true);
         signInModal.classList.remove('hidden');
-        signInError.classList.add('hidden');
-        setupGoogleSignIn();
+        signInError?.classList.add('hidden');
+        setupGoogleSignIn()
+            .catch(() => {})
+            .finally(() => setSignInPreparing(false));
     }
 
     function hideSignInModal() {
         signInModal.classList.add('hidden');
+        setSignInPreparing(false);
     }
 
     function finishAuthenticatedSession(user, token, toastMsg) {
@@ -927,7 +1341,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             finishAuthenticatedSession(data.user, data.token, 'Signed in with Google');
         } catch (error) {
-            hideAuthLoading();
+            hideAuthLoading(true);
             throw error;
         }
     }
@@ -935,59 +1349,76 @@ document.addEventListener('DOMContentLoaded', () => {
     async function setupGoogleSignIn() {
         if (googleSignInSetupPromise) return googleSignInSetupPromise;
         googleSignInSetupPromise = (async () => {
-            if (!googleSignInWrap || !googleSignInBtn) return;
-            const response = await fetch(`${API_URL}/auth/config`);
+            if (!googleSignInWrap || !googleSignInBtn) return false;
+            let response = await fetch(`${API_URL}/auth/config`);
+            if (response.status === 404) {
+                response = await fetch('/auth/config');
+            }
             const config = await response.json().catch(() => ({}));
             const clientId = (config.googleClientId || '').trim();
             if (!clientId) {
                 googleSignInWrap.classList.add('hidden');
-                return;
+                return false;
             }
             await loadGoogleIdentityScript();
             if (!window.google?.accounts?.id) {
                 throw new Error('Google sign-in is unavailable');
             }
-            googleSignInWrap.classList.remove('hidden');
-            const width = Math.max(240, Math.min(400, Math.round(googleSignInWrap.clientWidth || 320)));
+            const originHint = document.getElementById('googleOriginHint');
+            if (originHint) originHint.textContent = window.location.origin;
+            // Measure against the sheet while the preparing loader is visible.
+            const control = googleSignInWrap.querySelector('.google-sign-in__control');
+            const sheet = signInModal?.querySelector('.sheet-body');
+            const width = Math.max(240, Math.round(control?.clientWidth || sheet?.clientWidth || googleSignInWrap.clientWidth || 320));
             window.google.accounts.id.initialize({
                 client_id: clientId,
                 auto_select: false,
                 cancel_on_tap_outside: true,
+                use_fedcm_for_prompt: false,
                 callback: async (tokenResponse) => {
                     const credential = tokenResponse && tokenResponse.credential;
                     if (!credential) {
-                        showSignInError('Google sign-in failed');
+                        hideAuthLoading(true);
+                        document.getElementById('googleSignInHint')?.classList.remove('hidden');
+                        showSignInError(
+                            'Google blocked this site (origin_mismatch). Add this URL under Authorized JavaScript origins in Google Cloud Console, then try again.'
+                        );
                         return;
                     }
                     try {
                         await completeGoogleSignIn({ credential });
                     } catch (error) {
                         console.error('Google sign-in error', error);
-                        hideAuthLoading();
+                        hideAuthLoading(true);
                         showSignInError(error.message || 'Google sign-in failed');
                     }
                 },
             });
             googleSignInBtn.replaceChildren();
+            // Keep wrap in DOM but visually ready before reveal so the form never jumps.
+            googleSignInWrap.classList.remove('hidden');
             window.google.accounts.id.renderButton(googleSignInBtn, {
                 type: 'standard',
-                theme: 'outline',
+                theme: 'filled_black',
                 size: 'large',
                 text: 'continue_with',
-                shape: 'pill',
+                shape: 'rectangular',
                 width,
-                logo_alignment: 'center',
+                logo_alignment: 'left',
             });
+            const painted = await waitForGoogleButton();
+            return painted;
         })().catch((error) => {
             console.warn('Google sign-in unavailable', error);
             googleSignInSetupPromise = null;
             googleSignInWrap?.classList.add('hidden');
+            return false;
         });
         return googleSignInSetupPromise;
     }
 
     function setNavCurrent(activeBtn) {
-        [scanTab, contactsTab, networkTab, chatButton].forEach((t) => {
+        [scanTab, contactsTab, networkTab, referralsTab, adminTab, chatButton].forEach((t) => {
             if (!t) return;
             if (t === activeBtn) t.setAttribute('aria-current', 'page');
             else t.removeAttribute('aria-current');
@@ -1022,9 +1453,9 @@ document.addEventListener('DOMContentLoaded', () => {
             closeContactDetail();
             document.body.classList.remove('is-public-card');
             // First, update UI immediately to show the selected tab content
-            [scanTab, contactsTab, networkTab].forEach(t => t.classList.remove('tab-active'));
+            [scanTab, contactsTab, networkTab, referralsTab, adminTab].forEach(t => t?.classList.remove('tab-active'));
             myCardBtn?.classList.remove('is-active');
-            [scanContent, contactsContent, networkContent, myCardContent, publicCardContent].forEach(c => {
+            [scanContent, contactsContent, networkContent, referralsContent, adminContent, myCardContent, publicCardContent].forEach(c => {
                 if (!c) return;
                 c.classList.add('hidden');
                 c.classList.remove('fade-in');
@@ -1066,14 +1497,41 @@ document.addEventListener('DOMContentLoaded', () => {
                 networkContent.classList.remove('hidden');
                 networkContent.classList.add('fade-in');
                 
-                // Always refresh network visualizations when switching to the network tab
+                updateNetworkAssistantCopy();
                 if (contactsData.length > 0) {
-                    updateNetworkVisualization();
                     updateNetworkAnalytics();
                 } else {
-                    // Show loading state in network visualization area if needed
-                    networkGraph.innerHTML = '<div class="empty-state" style="box-shadow:none;background:transparent;"><p>Loading network…</p></div>';
+                    const lead = document.getElementById('networkLead');
+                    if (lead) lead.textContent = 'Loading your cards…';
                 }
+                networkChatInput?.focus();
+                requestAnimationFrame(() => {
+                    fitNetworkAssistant();
+                    requestAnimationFrame(fitNetworkAssistant);
+                });
+            } else if (tab === 'referrals') {
+                referralsTab?.classList.add('tab-active');
+                pulseNavIcon(referralsTab);
+                setNavCurrent(referralsTab);
+                if (referralsContent) {
+                    referralsContent.classList.remove('hidden');
+                    referralsContent.classList.add('fade-in');
+                }
+                loadReferralsBoard(referralsPane === 'given' ? 'given' : 'received');
+            } else if (tab === 'admin') {
+                if (!isAdminUser) {
+                    showToast('Admin access required', 'error');
+                    switchToTab('scan');
+                    return;
+                }
+                adminTab?.classList.add('tab-active');
+                pulseNavIcon(adminTab);
+                setNavCurrent(adminTab);
+                if (adminContent) {
+                    adminContent.classList.remove('hidden');
+                    adminContent.classList.add('fade-in');
+                }
+                loadAdminDashboard();
             } else if (tab === 'mycard') {
                 myCardBtn?.classList.add('is-active');
                 setNavCurrent(null);
@@ -1092,7 +1550,6 @@ document.addEventListener('DOMContentLoaded', () => {
                     if (tab === 'contacts') {
                         filterAndSortContacts();
                     } else if (tab === 'network') {
-                        updateNetworkVisualization();
                         updateNetworkAnalytics();
                     }
                 }).catch(error => {
@@ -1100,8 +1557,9 @@ document.addEventListener('DOMContentLoaded', () => {
                     // Show error state in the current tab
                     if (tab === 'contacts' && contactsList) {
                         contactsList.innerHTML = '<div class="text-center py-8 text-red-600"><p>Failed to load contacts. Please try again.</p></div>';
-                    } else if (tab === 'network' && networkGraph) {
-                        networkGraph.innerHTML = '<div class="text-center py-8 text-red-600"><p>Failed to load network data. Please try again.</p></div>';
+                    } else if (tab === 'network') {
+                        const lead = document.getElementById('networkLead');
+                        if (lead) lead.textContent = 'Failed to load network data. Please try again.';
                     }
                 });
             }
@@ -1114,6 +1572,8 @@ document.addEventListener('DOMContentLoaded', () => {
     scanTab.addEventListener('click', () => switchToTab('scan'));
     contactsTab.addEventListener('click', () => switchToTab('contacts'));
     networkTab.addEventListener('click', () => switchToTab('network'));
+    referralsTab?.addEventListener('click', () => switchToTab('referrals'));
+    adminTab?.addEventListener('click', () => switchToTab('admin'));
     goToContacts.addEventListener('click', (e) => {
         e.preventDefault();
         switchToTab('contacts');
@@ -1286,6 +1746,80 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function cardPreviewSrc(contact) {
         return contact.cachedImageUrl || contact.frontImage || contact.originalImageUrl || contact.imageUrl || '';
+    }
+
+    function resolveChatMatch(match) {
+        const cardId = String(match?.cardId || '').trim();
+        if (!cardId) return null;
+        const saved = contactsData.find((contact) => contact.cardId === cardId);
+        return normalizeSavedCard({ ...(match || {}), ...(saved || {}), cardId });
+    }
+
+    function renderChatMatches(matches) {
+        const grid = document.createElement('div');
+        grid.className = 'chat-matches';
+        (matches || []).forEach((raw) => {
+            const contact = resolveChatMatch(raw);
+            if (!contact) return;
+            const preview = cardPreviewSrc(contact);
+            const role = [contact.title, contact.company].filter(Boolean).join(' · ');
+            const initial = (contact.name || contact.company || 'C').trim().charAt(0).toUpperCase();
+            const card = document.createElement('article');
+            card.className = 'saved-card';
+            card.dataset.cardId = contact.cardId;
+            card.setAttribute('role', 'button');
+            card.tabIndex = 0;
+            card.innerHTML = `
+                <div class="saved-card__preview${preview ? ' is-loading' : ''}">
+                    ${preview
+                        ? `<span class="media-loader" aria-hidden="true"></span><img src="${preview}" alt="" loading="lazy">`
+                        : `<div class="saved-card__preview-fallback">${escapeHtml(initial)}</div>`}
+                </div>
+                <div class="saved-card__body">
+                    <div class="saved-card__row">
+                        <div>
+                            <h3>${escapeHtml(contact.name || 'Unnamed contact')}</h3>
+                            ${role ? `<p class="saved-card__meta">${escapeHtml(role)}</p>` : ''}
+                        </div>
+                    </div>
+                </div>
+            `;
+            const open = () => {
+                const latest = contactsData.find((item) => item.cardId === contact.cardId) || contact;
+                hideChat();
+                openContactDetail(latest);
+            };
+            card.addEventListener('click', open);
+            card.addEventListener('keydown', (event) => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault();
+                    open();
+                }
+            });
+            const actions = document.createElement('div');
+            actions.className = 'chat-matches__actions';
+            const referBtn = document.createElement('button');
+            referBtn.type = 'button';
+            referBtn.className = 'chip-btn';
+            referBtn.textContent = 'Refer';
+            referBtn.addEventListener('click', (event) => {
+                event.stopPropagation();
+                hideChat();
+                openReferModal(contact);
+            });
+            actions.appendChild(referBtn);
+            card.querySelector('.saved-card__body')?.appendChild(actions);
+            const img = card.querySelector('.saved-card__preview.is-loading img');
+            if (img) {
+                const frame = img.parentElement;
+                const finish = () => frame?.classList.remove('is-loading');
+                img.addEventListener('load', finish, { once: true });
+                img.addEventListener('error', finish, { once: true });
+                if (img.complete) finish();
+            }
+            grid.appendChild(card);
+        });
+        return grid;
     }
 
     function formatSavedAgo(iso) {
@@ -1867,6 +2401,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const quick = document.getElementById('contactDetailQuick');
         quick.innerHTML = `
             <button type="button" class="btn-luxury" id="contactDetailSave"><span>Save to Phone</span></button>
+            <button type="button" class="chip-btn" id="contactDetailRefer">Refer</button>
             <button type="button" class="chip-btn" id="contactDetailShare">Share Connection</button>
             <button type="button" class="chip-btn" id="contactDetailEditBtn">Edit</button>
         `;
@@ -1874,6 +2409,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
         quick.querySelector('#contactDetailSave')?.addEventListener('click', () => {
             openSaveToPhoneModal(contact);
+        });
+        quick.querySelector('#contactDetailRefer')?.addEventListener('click', () => {
+            openReferModal(contact);
         });
         quick.querySelector('#contactDetailShare')?.addEventListener('click', async () => {
             const result = await shareVCardContent(await vcardForContact(contact), contact);
@@ -2068,9 +2606,14 @@ document.addEventListener('DOMContentLoaded', () => {
             history.pushState({ folioCard: activeDetailContact.cardId }, '');
             return;
         }
+        if (!document.getElementById('referralPublicView')?.classList.contains('hidden')) {
+            closeReferralPublic(true);
+            return;
+        }
         if (!document.getElementById('contactDetailView')?.classList.contains('hidden')) {
             closeContactDetail(true);
         }
+        maybeOpenReferralFromPath();
     });
 
     document.addEventListener('visibilitychange', () => {
@@ -2097,8 +2640,8 @@ document.addEventListener('DOMContentLoaded', () => {
         pendingFrontUpload = null;
         const mascot = document.getElementById('scanMascot');
         const mascotLive = document.getElementById('scanMascotLive');
-        if (mascot) mascot.src = 'assets/mascot-idle.svg';
-        if (mascotLive) mascotLive.src = 'assets/mascot-idle.svg';
+        if (mascot) mascot.src = '/assets/mascot-idle.svg';
+        if (mascotLive) mascotLive.src = '/assets/mascot-idle.svg';
     });
 
     // Update createThumbnail function
@@ -2140,8 +2683,58 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // Process Single Business Card File
-    async function compressImageFile(file, maxDim = 1400, quality = 0.72) {
+    // Keep card photos small for Postgres (iPhone HEIC/JPEG can be several MB).
+    const SCAN_IMAGE_MAX_DIM = 1280;
+    const SCAN_IMAGE_TARGET_BYTES = 100 * 1024;
+    const SCAN_IMAGE_MIN_QUALITY = 0.42;
+
+    function dataUrlByteSize(dataUrl) {
+        const b64 = String(dataUrl || '').split(',')[1] || '';
+        return Math.floor((b64.length * 3) / 4);
+    }
+
+    function scaleCanvas(source, maxDim) {
+        let width = source.width || source.videoWidth || 1;
+        let height = source.height || source.videoHeight || 1;
+        const scale = Math.min(1, maxDim / Math.max(width, height));
+        width = Math.max(1, Math.round(width * scale));
+        height = Math.max(1, Math.round(height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(source, 0, 0, width, height);
+        return canvas;
+    }
+
+    function canvasToJpegUnderBudget(sourceCanvas, targetBytes = SCAN_IMAGE_TARGET_BYTES, startQuality = 0.76) {
+        let canvas = sourceCanvas;
+        let quality = startQuality;
+        let dataUrl = canvas.toDataURL('image/jpeg', quality);
+
+        const shrinkQuality = () => {
+            while (dataUrlByteSize(dataUrl) > targetBytes && quality > SCAN_IMAGE_MIN_QUALITY + 0.01) {
+                quality = Math.max(SCAN_IMAGE_MIN_QUALITY, Number((quality - 0.08).toFixed(2)));
+                dataUrl = canvas.toDataURL('image/jpeg', quality);
+            }
+        };
+
+        shrinkQuality();
+
+        let attempts = 0;
+        while (dataUrlByteSize(dataUrl) > targetBytes && attempts < 5 && Math.max(canvas.width, canvas.height) > 640) {
+            attempts += 1;
+            canvas = scaleCanvas(canvas, Math.round(Math.max(canvas.width, canvas.height) * 0.82));
+            quality = Math.min(quality, 0.68);
+            dataUrl = canvas.toDataURL('image/jpeg', quality);
+            shrinkQuality();
+        }
+        return dataUrl;
+    }
+
+    async function compressImageFile(file, maxDim = SCAN_IMAGE_MAX_DIM, quality = 0.76) {
         const dataUrl = await new Promise((resolve, reject) => {
             const reader = new FileReader();
             reader.onload = () => resolve(reader.result);
@@ -2153,15 +2746,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 const source = await FolioCrop.loadCanvas(dataUrl);
                 const cropped = FolioCrop.autoCrop(source);
                 const frame = cropped.changed ? cropped.canvas : source;
-                let { width, height } = frame;
-                const scale = Math.min(1, maxDim / Math.max(width, height));
-                width = Math.max(1, Math.round(width * scale));
-                height = Math.max(1, Math.round(height * scale));
-                const canvas = document.createElement('canvas');
-                canvas.width = width;
-                canvas.height = height;
-                canvas.getContext('2d').drawImage(frame, 0, 0, width, height);
-                return canvas.toDataURL('image/jpeg', quality);
+                return canvasToJpegUnderBudget(scaleCanvas(frame, maxDim), SCAN_IMAGE_TARGET_BYTES, quality);
             } catch (err) {
                 console.warn('FolioCrop compress fallback', err);
             }
@@ -2170,16 +2755,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const img = new Image();
             img.onload = () => {
                 const cropped = cropToVisitingCard(img);
-                let { width, height } = cropped;
-                const scale = Math.min(1, maxDim / Math.max(width, height));
-                width = Math.max(1, Math.round(width * scale));
-                height = Math.max(1, Math.round(height * scale));
-                const canvas = document.createElement('canvas');
-                canvas.width = width;
-                canvas.height = height;
-                const ctx = canvas.getContext('2d');
-                ctx.drawImage(cropped, 0, 0, width, height);
-                resolve(canvas.toDataURL('image/jpeg', quality));
+                resolve(canvasToJpegUnderBudget(scaleCanvas(cropped, maxDim), SCAN_IMAGE_TARGET_BYTES, quality));
             };
             img.onerror = () => resolve(dataUrl);
             img.src = dataUrl;
@@ -3388,310 +3964,1025 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
 
-    // Function to update network visualization
-    function updateNetworkVisualization() {
-        const networkContainer = document.getElementById('networkGraph');
-        const emptyNetworkMsg = document.getElementById('minContactsMessage');
-        
+    const INDUSTRY_PALETTE = ['#e8a54b', '#7eb6ff', '#5ec8d8', '#c9b08a', '#8fd18a', '#e08b8b', '#b9a0e8', '#f0c36a', '#6f8fbf', '#f2a7c3', '#9ad0a0', '#d7c4a3'];
+    const INDUSTRY_COLORS = {
+        Construction: '#e8a54b',
+        Electrical: '#7eb6ff',
+        Plumbing: '#5ec8d8',
+        HVAC: '#8fd0ff',
+        'Architecture & Design': '#c9b08a',
+        'Real Estate': '#d7c4a3',
+        Technology: '#b59bff',
+        Healthcare: '#8fd18a',
+        Finance: '#f0c36a',
+        Manufacturing: '#c4b5a0',
+        Retail: '#f2a7c3',
+        Education: '#b9a0e8',
+        Legal: '#d7d3ea',
+        Consulting: '#9ad0c8',
+        Hospitality: '#e7a08c',
+        Transportation: '#6f8fbf',
+        Energy: '#e2c16b',
+        Telecommunications: '#7ec8e3',
+        Media: '#d98bb8',
+        Agriculture: '#9dcc8a',
+        Government: '#aeb8c9',
+        'Non-Profit': '#c9b6e8',
+        Automotive: '#d0a080',
+        Other: '#9aa3b5',
+        Leadership: '#f0c36a',
+        Management: '#7eb6ff',
+        Sales: '#f2a7c3',
+        Design: '#c9b08a',
+        Engineering: '#8fd18a',
+        'Field work': '#e8a54b',
+        Advisory: '#b9a0e8',
+        Administration: '#aeb8c9',
+        Operations: '#5ec8d8',
+        General: '#9aa3b5'
+    };
+    const industryColorIndex = new Map();
+    const INDUSTRY_RULES = [
+        ['Electrical', /electric|electrician|switchgear|wiring|voltage|power system|\bcontrols?\b|\bplc\b|scada/i],
+        ['Plumbing', /plumb|sanitary|drainage/i],
+        ['HVAC', /hvac|air[\s-]?condition|ventilation|chiller|refrigerat/i],
+        ['Architecture & Design', /architect|interior/i],
+        ['Construction', /construct|builder|contractor|civil|concrete|mason|infrastructure|\bmep\b|site engineer/i],
+        ['Real Estate', /real estate|realtor|property/i],
+        ['Healthcare', /health|hospital|clinic|pharma|medical|doctor|dental/i],
+        ['Finance', /bank|financ|invest|insurance|capital|accountan/i],
+        ['Legal', /\blaw\b|legal|attorney|advocate/i],
+        ['Education', /school|university|college|education|academy/i],
+        ['Technology', /software|technolog|developer|\bit\b|saas|digital|cyber|data/i],
+        ['Energy', /\benergy\b|solar|renewable|utility|\boil\b|\bgas\b/i],
+        ['Telecommunications', /telecom|wireless|broadband/i],
+        ['Transportation', /logistic|transport|shipping|freight|airline|supply chain/i],
+        ['Hospitality', /hotel|hospitality|restaurant|tourism/i],
+        ['Retail', /retail|\bstore\b|ecommerce|\bshop\b/i],
+        ['Manufacturing', /manufactur|factory|industrial/i],
+        ['Media', /\bmedia\b|marketing|advertis|publish/i],
+        ['Agriculture', /agri|farm|crop/i],
+        ['Automotive', /automotive|vehicle|\bmotor\b/i],
+        ['Consulting', /consult/i],
+        ['Government', /government|municipal|ministry/i],
+        ['Non-Profit', /non-?profit|foundation|\bngo\b/i]
+    ];
+    const ROLE_RULES = [
+        ['Leadership', /\b(ceo|cto|cfo|coo|founder|owner|partner|president|director|principal|proprietor)\b/i],
+        ['Management', /\b(manager|head|supervisor)\b/i],
+        ['Sales', /\b(sales|business development|account executive)\b/i],
+        ['Design', /\b(design|creative|architect)\b/i],
+        ['Engineering', /\b(engineer|developer)\b/i],
+        ['Field work', /\b(technician|installer|operator|foreman|electrician|plumber)\b/i],
+        ['Advisory', /\b(consult|advisor|analyst)\b/i],
+        ['Administration', /\b(admin|assistant|coordinator|receptionist)\b/i],
+        ['Operations', /\b(operation|procurement|project|logistics)\b/i]
+    ];
+    const SPECIALTY_RULES = [
+        ['Controls', /control|automation|\bplc\b|scada/i],
+        ['Installation', /install|wiring|commission/i],
+        ['Maintenance', /maintenance|repair|\bservice\b/i],
+        ['Civil works', /civil|structural|concrete/i],
+        ['Project management', /project manager|project management/i],
+        ['Site operations', /\bsite\b|foreman/i],
+        ['Interior', /interior/i],
+        ['Software', /software|developer|\bsaas\b/i],
+        ['Sales', /\bsales\b|business development/i],
+        ['Design', /\bdesign\b/i]
+    ];
+    let aiCategoryTried = false;
+    let networkControlsBound = false;
+
+    function cardClueText(contact) {
+        const tags = Array.isArray(contact.tags) ? contact.tags.join(' ') : (contact.tags || '');
+        return [contact.company, contact.title, contact.department, contact.notes, contact.website, contact.industry, tags]
+            .filter(Boolean)
+            .join(' ');
+    }
+
+    function inferIndustry(contact) {
+        const blob = cardClueText(contact);
+        for (const [name, pattern] of INDUSTRY_RULES) {
+            if (pattern.test(blob)) return name;
+        }
+        const current = (contact.industry || '').trim();
+        if (current && current !== 'Other' && current !== 'Unknown') return current;
+        return 'Other';
+    }
+
+    function inferRole(contact) {
+        const title = `${contact.title || ''} ${contact.department || ''}`;
+        for (const [name, pattern] of ROLE_RULES) {
+            if (pattern.test(title)) return name;
+        }
+        return 'General';
+    }
+
+    function inferSpecialty(contact) {
+        const blob = cardClueText(contact);
+        for (const [name, pattern] of SPECIALTY_RULES) {
+            if (pattern.test(blob)) return name;
+        }
+        return inferRole(contact);
+    }
+
+    function networkColor(name) {
+        if (INDUSTRY_COLORS[name]) return INDUSTRY_COLORS[name];
+        if (!industryColorIndex.has(name)) industryColorIndex.set(name, industryColorIndex.size);
+        return INDUSTRY_PALETTE[industryColorIndex.get(name) % INDUSTRY_PALETTE.length];
+    }
+
+    function applyLocalCategories() {
+        contactsData.forEach((contact) => {
+            if (contact.categorySource === 'ai' && contact.specialty && contact.industry && contact.industry !== 'Other') return;
+            if (!contact.industry || contact.industry === 'Other' || contact.industry === 'Unknown') {
+                const guessed = inferIndustry(contact);
+                if (guessed !== 'Other') contact.industry = guessed;
+            }
+            if (!contact.specialty) contact.specialty = inferSpecialty(contact);
+        });
+    }
+
+    function cardNeedsAiCategory(contact) {
+        const industry = (contact.industry || '').trim();
+        const specialty = (contact.specialty || '').trim();
+        if (contact.categorySource === 'ai' && specialty && industry && industry !== 'Other' && industry !== 'Unknown') {
+            return false;
+        }
+        return true;
+    }
+
+    function setNetworkMapNote(message) {
+        const note = document.getElementById('networkMapNote');
+        if (note && message) note.textContent = message;
+    }
+
+    async function ensureAiCategories() {
+        applyLocalCategories();
+        if (aiCategoryTried || !contactsData.length) return;
+        if (!contactsData.some(cardNeedsAiCategory)) return;
+        aiCategoryTried = true;
+        setNetworkMapNote('Folio is sorting your cards into industries…');
         try {
-            if (!networkContainer) {
-                console.error('Network container element not found');
-                return;
+            const response = await fetch(`${API_URL}/categorize`, {
+                method: 'POST',
+                headers: authHeaders(),
+                body: JSON.stringify({ userId })
+            });
+            if (!response.ok) throw new Error('categorize failed');
+            const data = await response.json();
+            (data.categories || []).forEach((item) => {
+                const contact = contactsData.find((entry) => entry.cardId === item.cardId);
+                if (!contact) return;
+                if (item.industry) contact.industry = item.industry;
+                if (item.specialty) contact.specialty = item.specialty;
+                if (item.categorySource) contact.categorySource = item.categorySource;
+            });
+            if (!networkContent.classList.contains('hidden')) {
+                updateNetworkVisualization();
+                updateNetworkAnalytics();
             }
-
-            // Clear previous content
-            networkContainer.innerHTML = '';
-            
-            // If there are fewer than 2 contacts, show the message and don't render the visualization
-            if (!contactsData || contactsData.length < 2) {
-                // Create or show the message element
-                networkContainer.innerHTML = `
-                    <div id="minContactsMessage" class="flex items-center justify-center h-64 text-gray-500">
-                        Add at least 2 contacts to see a network visualization
-                    </div>
-                `;
-                
-                // Update charts too for consistency
-                updateCompanyDistributionChart();
-                updateIndustryInsightsChart();
-                
-                return;
-            }
-            
-            // Stop any existing simulation
-            if (window.currentSimulation) {
-                try {
-                    window.currentSimulation.stop();
-                } catch (e) {
-                    console.log('Error stopping previous simulation:', e);
-                }
-                window.currentSimulation = null;
-            }
-            
-            // D3 Network Visualization Implementation
-            
-            // Get the view type (company, industry, location)
-            const viewType = document.getElementById('networkViewType')?.value || 'company';
-            
-            // Set up the SVG container with responsive dimensions
-            const width = networkContainer.clientWidth;
-            const height = networkContainer.clientHeight || 400;
-            
-            const svg = d3.select("#networkGraph")
-                .append("svg")
-                .attr("width", width)
-                .attr("height", height)
-                .attr("viewBox", [0, 0, width, height])
-                .attr("style", "max-width: 100%; height: auto;");
-            
-            // Add zoom behavior
-            const zoom = d3.zoom()
-                .scaleExtent([0.5, 5])
-                .on("zoom", (event) => {
-                    g.attr("transform", event.transform);
-                });
-            
-            svg.call(zoom);
-            
-            // Create a group for all elements to enable zooming
-            const g = svg.append("g");
-            
-            // Create the graph data structure
-            const nodes = [];
-            const links = [];
-            
-            // Add user as central node
-            nodes.push({
-                id: "user",
-                name: "You",
-                group: "center",
-                radius: 20
-            });
-            
-            // Process contacts based on view type
-            const groupedContacts = {};
-            
-            contactsData.forEach(contact => {
-                let groupKey;
-                
-                switch(viewType) {
-                    case 'industry':
-                        // Use the industry field directly from the contact
-                        groupKey = contact.industry || "Unknown";
-                        break;
-                    case 'location':
-                        // Extract location from address if available
-                        groupKey = extractLocation(contact.address) || "Unknown";
-                        break;
-                    case 'company':
-                    default:
-                        groupKey = contact.company || "Unknown";
-                }
-                
-                if (!groupedContacts[groupKey]) {
-                    groupedContacts[groupKey] = [];
-                    
-                    // Add a group node
-                    nodes.push({
-                        id: `group-${groupKey}`,
-                        name: groupKey,
-                        group: groupKey,
-                        radius: 15,
-                        isGroupNode: true
-                    });
-                    
-                    // Link group to center
-                    links.push({
-                        source: "user",
-                        target: `group-${groupKey}`,
-                        value: 1
-                    });
-                }
-                
-                // Add contact to group
-                groupedContacts[groupKey].push(contact);
-                
-                // Add contact node
-                nodes.push({
-                    id: contact.cardId,
-                    name: contact.name || "Unknown",
-                    title: contact.title || "",
-                    company: contact.company || "",
-                    email: contact.email || "",
-                    phone: contact.phone || "",
-                    group: groupKey,
-                    radius: 8,
-                    imageUrl: contact.cachedImageUrl
-                });
-                
-                // Link contact to its group
-                links.push({
-                    source: `group-${groupKey}`,
-                    target: contact.cardId,
-                    value: 1
-                });
-            });
-            
-            // Create a color scale for groups
-            const groups = [...new Set(nodes.map(d => d.group))];
-            const color = d3.scaleOrdinal()
-                .domain(groups)
-                .range(d3.schemeCategory10);
-            
-            // Create the force simulation with improved forces
-            const simulation = d3.forceSimulation(nodes)
-                .force("link", d3.forceLink(links).id(d => d.id).distance(d => {
-                    // Different distances based on node types
-                    if (d.source.id === "user" || d.target.id === "user") return 80;
-                    return 40;
-                }))
-                .force("charge", d3.forceManyBody().strength(d => {
-                    // Different strengths based on node types
-                    if (d.id === "user") return -300;
-                    if (d.isGroupNode) return -150;
-                    return -50;
-                }))
-                .force("center", d3.forceCenter(width / 2, height / 2))
-                .force("collision", d3.forceCollide().radius(d => d.radius * 1.5))
-                .force("x", d3.forceX(width / 2).strength(0.05))
-                .force("y", d3.forceY(height / 2).strength(0.05));
-            
-            // Create links
-            const link = g.append("g")
-                .selectAll("line")
-                .data(links)
-                .join("line")
-                .attr("stroke", "#999")
-                .attr("stroke-opacity", 0.6)
-                .attr("stroke-width", d => Math.sqrt(d.value));
-            
-            // Create node groups
-            const node = g.append("g")
-                .selectAll("g")
-                .data(nodes)
-                .join("g")
-                .call(drag(simulation));
-            
-            // Add circles to nodes
-            node.append("circle")
-                .attr("r", d => d.radius)
-                .attr("fill", d => {
-                    if (d.id === "user") return "#4f46e5"; // Indigo for user
-                    if (d.isGroupNode) return color(d.group);
-                    return d3.color(color(d.group)).brighter(0.5);
-                })
-                .attr("stroke", d => d3.color(color(d.group)).darker(0.5))
-                .attr("stroke-width", 1.5);
-            
-            // Add labels to nodes
-            node.append("text")
-                .attr("dx", d => d.radius + 5)
-                .attr("dy", ".35em")
-                .text(d => d.name)
-                .attr("font-size", d => {
-                    if (d.id === "user" || d.isGroupNode) return "12px";
-                    return "10px";
-                })
-                .attr("fill", "#333");
-            
-            // Add tooltips
-            node.append("title")
-                .text(d => {
-                    if (d.id === "user") return "You";
-                    if (d.isGroupNode) return `Group: ${d.name}`;
-                    return `${d.name}\n${d.title}\n${d.company}\n${d.email}\n${d.phone}`;
-                });
-            
-            // Update positions on tick
-            simulation.on("tick", () => {
-                link
-                    .attr("x1", d => d.source.x)
-                    .attr("y1", d => d.source.y)
-                    .attr("x2", d => d.target.x)
-                    .attr("y2", d => d.target.y);
-                    
-                node.attr("transform", d => `translate(${d.x},${d.y})`);
-            });
-            
-            // Add legend
-            const legend = svg.append("g")
-                .attr("class", "legend")
-                .attr("transform", `translate(10, 10)`);
-            
-            legend.append("circle")
-                .attr("r", 6)
-                .attr("cx", 6)
-                .attr("cy", 6)
-                .attr("fill", "#4f46e5");
-            
-            legend.append("text")
-                .attr("x", 18)
-                .attr("y", 10)
-                .text("You")
-                .attr("font-size", "12px");
-            
-            legend.append("circle")
-                .attr("r", 6)
-                .attr("cx", 6)
-                .attr("cy", 26)
-                .attr("fill", color(groups[0] || "Unknown"));
-            
-            legend.append("text")
-                .attr("x", 18)
-                .attr("y", 30)
-                .text("Group")
-                .attr("font-size", "12px");
-            
-            legend.append("circle")
-                .attr("r", 6)
-                .attr("cx", 6)
-                .attr("cy", 46)
-                .attr("fill", d3.color(color(groups[0] || "Unknown")).brighter(0.5));
-            
-            legend.append("text")
-                .attr("x", 18)
-                .attr("y", 50)
-                .text("Contact")
-                .attr("font-size", "12px");
-            
-            // Run simulation for a bit to stabilize the layout
-            simulation.alpha(1).restart();
-            for (let i = 0; i < 100; ++i) simulation.tick();
-            
-            // Update network analytics
-            updateNetworkAnalytics(groupedContacts);
-            
-            // Add event listener for view type change
-            document.getElementById('networkViewType')?.addEventListener('change', updateNetworkVisualization);
-            
-            // Add event listener for fullscreen button
-            document.getElementById('fullscreenNetworkBtn')?.addEventListener('click', toggleFullscreenNetwork);
-            
-            // Add reset zoom button
-            const resetZoomBtn = document.createElement('button');
-            resetZoomBtn.className = 'bg-gray-200 hover:bg-gray-300 p-1 rounded absolute top-4 right-4';
-            resetZoomBtn.innerHTML = `
-                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
-                </svg>
-            `;
-            resetZoomBtn.addEventListener('click', () => {
-                svg.transition().duration(750).call(
-                    zoom.transform,
-                    d3.zoomIdentity
-                );
-            });
-            networkContainer.appendChild(resetZoomBtn);
-            
-            // Store references for cleanup
-            window.currentNetworkSvg = svg;
-            window.currentSimulation = simulation;
-
+            setNetworkMapNote(data.source === 'ai'
+                ? 'Split by industry, then by specialty. Tap a slice to see who is in it.'
+                : 'Grouped from the details on your cards.');
         } catch (error) {
-            console.error('Error updating network visualization:', error);
-            networkContainer.innerHTML = '<div class="text-center py-4 text-red-500">Error creating network visualization</div>';
+            console.error('Industry categorization failed:', error);
+            setNetworkMapNote('Grouped from the details on your cards.');
         }
     }
+
+    function displayIndustry(contact) {
+        const industry = (contact.industry || '').trim();
+        if (industry && industry !== 'Unknown') return industry;
+        return inferIndustry(contact);
+    }
+
+    function displaySpecialty(contact) {
+        return (contact.specialty || '').trim() || inferSpecialty(contact);
+    }
+
+    let networkFindChip = '';
+    let networkFindValue = '';
+    let networkDeskBound = false;
+    let networkReferralsTried = false;
+
+    function contactTags(contact) {
+        return Array.isArray(contact.tags) ? contact.tags : parseTagsInput(contact.tags);
+    }
+
+    function contactCity(contact) {
+        const address = String(contact.address || '').trim();
+        if (!address) return '';
+        const parts = address.split(',').map((part) => part.trim()).filter(Boolean);
+        if (parts.length >= 3) return parts[parts.length - 2] || parts[parts.length - 1];
+        if (parts.length === 2) return parts[1];
+        return parts[0] || '';
+    }
+
+    function daysSinceAdded(contact) {
+        const raw = contact.dateAdded || contact.createdAt || '';
+        const date = new Date(raw);
+        if (Number.isNaN(date.getTime())) return null;
+        return Math.floor((Date.now() - date.getTime()) / 86400000);
+    }
+
+    function contactWarmth(contact) {
+        const follow = getFollowUpStatus(contact.followUpDate);
+        if (follow === 'overdue' || follow === 'dueSoon') return 'Follow-up';
+        const age = daysSinceAdded(contact);
+        if (age !== null && age <= 7) return 'New';
+        const notes = String(contact.notes || '').trim();
+        if ((age !== null && age >= 30) && !notes && !contact.followUpDate) return 'Cold';
+        return 'Warm';
+    }
+
+    function contactHaystack(contact) {
+        return [
+            contact.name, contact.title, contact.company, contact.department,
+            displayIndustry(contact), displaySpecialty(contact), inferRole(contact),
+            contact.email, contact.phone, contact.address, contact.notes, contact.website,
+            contactTags(contact).join(' '), contactCity(contact), contactWarmth(contact)
+        ].filter(Boolean).join(' ').toLowerCase();
+    }
+
+    function whatsAppHref(phone) {
+        let digits = normalizePhone(firstPhoneNumber(phone));
+        if (!digits) return '';
+        if (digits.length === 10) digits = `91${digits}`;
+        return `https://wa.me/${digits}`;
+    }
+
+    function startNetworkScan() {
+        switchToTab('scan');
+        startLiveCamera(document.getElementById('cameraPanel'));
+    }
+
+    function networkPersonMarkup(contact, reason) {
+        const role = [contact.title, contact.company].filter(Boolean).join(' · ');
+        const phone = firstPhoneNumber(contact.phone);
+        const wa = whatsAppHref(contact.phone);
+        return `
+            <article class="network-person-card" data-card="${escapeHtml(contact.cardId)}">
+                <div class="network-person-card__top">
+                    <div>
+                        <p class="network-person-card__name">${escapeHtml(contact.name || 'Unnamed')}</p>
+                        <p class="network-person-card__meta">${escapeHtml(role || displaySpecialty(contact) || displayIndustry(contact))}</p>
+                        ${reason ? `<p class="network-person-card__reason">${escapeHtml(reason)}</p>` : ''}
+                    </div>
+                    <span class="network-count">${escapeHtml(contactWarmth(contact))}</span>
+                </div>
+                <div class="network-person-card__actions">
+                    ${phone ? `<a class="chip-btn" href="tel:${escapeHtml(phone)}">Call</a>` : ''}
+                    ${wa ? `<a class="chip-btn" href="${escapeHtml(wa)}" target="_blank" rel="noopener">WhatsApp</a>` : ''}
+                    ${contact.email ? `<a class="chip-btn" href="mailto:${escapeHtml(contact.email)}">Email</a>` : ''}
+                    <button type="button" class="chip-btn" data-network-open="${escapeHtml(contact.cardId)}">Open</button>
+                    <button type="button" class="chip-btn chip-btn--accent" data-network-refer="${escapeHtml(contact.cardId)}">Refer</button>
+                </div>
+            </article>
+        `;
+    }
+
+    function bindNetworkPersonActions(root) {
+        if (!root) return;
+        root.querySelectorAll('[data-network-open]').forEach((button) => {
+            button.addEventListener('click', () => {
+                const contact = contactsData.find((item) => item.cardId === button.dataset.networkOpen);
+                if (contact) openContactDetail(contact);
+            });
+        });
+        root.querySelectorAll('[data-network-refer]').forEach((button) => {
+            button.addEventListener('click', () => {
+                const contact = contactsData.find((item) => item.cardId === button.dataset.networkRefer);
+                if (contact) openReferModal(contact);
+            });
+        });
+    }
+
+    function referredContactKeys() {
+        const keys = new Set();
+        [...(referralsCache.given || []), ...(referralsCache.received || [])].forEach((item) => {
+            const contact = item.contact || {};
+            if (contact.cardId) keys.add(`id:${contact.cardId}`);
+            if (contact.email) keys.add(`email:${normalizeEmail(contact.email)}`);
+            if (contact.phone) keys.add(`phone:${normalizePhone(contact.phone)}`);
+            if (contact.name) keys.add(`name:${String(contact.name).trim().toLowerCase()}`);
+        });
+        return keys;
+    }
+
+    function contactWasReferred(contact, keys) {
+        return keys.has(`id:${contact.cardId}`)
+            || (contact.email && keys.has(`email:${normalizeEmail(contact.email)}`))
+            || (contact.phone && keys.has(`phone:${normalizePhone(contact.phone)}`))
+            || (contact.name && keys.has(`name:${String(contact.name).trim().toLowerCase()}`));
+    }
+
+    function openReferralItems() {
+        return [...(referralsCache.received || []), ...(referralsCache.given || [])]
+            .filter((item) => !['closed', 'done', 'completed', 'cancelled'].includes(String(item.status || '').toLowerCase()));
+    }
+
+    function buildDoNextItems() {
+        const items = [];
+        const seen = new Set();
+        const push = (contact, reason, rank) => {
+            if (!contact || seen.has(contact.cardId)) return;
+            seen.add(contact.cardId);
+            items.push({ contact, reason, rank });
+        };
+
+        contactsData.forEach((contact) => {
+            const status = getFollowUpStatus(contact.followUpDate);
+            if (status === 'overdue') push(contact, `Overdue follow-up · ${contact.followUpDate}`, 1);
+        });
+        contactsData.forEach((contact) => {
+            const status = getFollowUpStatus(contact.followUpDate);
+            if (status === 'dueSoon') push(contact, `Follow-up due · ${contact.followUpDate}`, 2);
+        });
+        contactsData.forEach((contact) => {
+            const age = daysSinceAdded(contact);
+            if (age !== null && age <= 7 && !contact.followUpDate) {
+                push(contact, 'Saved this week · set a follow-up', 3);
+            }
+        });
+        contactsData.forEach((contact) => {
+            if (!String(contact.notes || '').trim()) {
+                push(contact, 'No notes yet · add where you met', 4);
+            }
+        });
+
+        return items.sort((a, b) => a.rank - b.rank).slice(0, 8);
+    }
+
+    function renderNetworkPulse() {
+        const pulse = document.getElementById('networkPulse');
+        const lead = document.getElementById('networkLead');
+        if (!pulse) return;
+        const overdue = contactsData.filter((c) => getFollowUpStatus(c.followUpDate) === 'overdue').length;
+        const dueSoon = contactsData.filter((c) => getFollowUpStatus(c.followUpDate) === 'dueSoon').length;
+        const openRefs = openReferralItems().length;
+        const followCount = overdue + dueSoon;
+        pulse.innerHTML = `
+            <div class="network-pulse__tile"><span>Follow-ups</span><strong>${followCount}</strong></div>
+            <div class="network-pulse__tile"><span>Open referrals</span><strong>${openRefs}</strong></div>
+            <div class="network-pulse__tile"><span>People</span><strong>${contactsData.length}</strong></div>
+        `;
+        if (lead) {
+            if (!contactsData.length) {
+                lead.textContent = 'Follow up, find the right person, and pass work on.';
+            } else if (followCount || openRefs) {
+                lead.textContent = `${followCount} follow-up${followCount === 1 ? '' : 's'} waiting. ${openRefs} referral${openRefs === 1 ? '' : 's'} still open.`;
+            } else {
+                lead.textContent = `${contactsData.length} saved card${contactsData.length === 1 ? '' : 's'}. Find someone, or pass work on.`;
+            }
+        }
+    }
+
+    function renderNetworkDoNext() {
+        const list = document.getElementById('networkDoNext');
+        const count = document.getElementById('networkDoNextCount');
+        if (!list) return;
+        const items = buildDoNextItems();
+        if (count) count.textContent = items.length ? `${items.length}` : '';
+        if (!items.length) {
+            list.innerHTML = '<p class="network-empty-copy">Nothing urgent. New cards and follow-ups will land here.</p>';
+            return;
+        }
+        list.innerHTML = items.map((item) => networkPersonMarkup(item.contact, item.reason)).join('');
+        bindNetworkPersonActions(list);
+    }
+
+    function findFacetValues(chip) {
+        const counts = new Map();
+        contactsData.forEach((contact) => {
+            let value = '';
+            if (chip === 'industry') value = displayIndustry(contact);
+            else if (chip === 'company') value = (contact.company || '').trim();
+            else if (chip === 'city') value = contactCity(contact);
+            else if (chip === 'role') value = inferRole(contact);
+            else if (chip === 'warmth') value = contactWarmth(contact);
+            if (!value) return;
+            counts.set(value, (counts.get(value) || 0) + 1);
+        });
+        return Array.from(counts.entries()).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+    }
+
+    function contactMatchesFind(contact, query) {
+        if (networkFindChip && networkFindValue) {
+            const current = networkFindChip === 'industry' ? displayIndustry(contact)
+                : networkFindChip === 'company' ? (contact.company || '').trim()
+                : networkFindChip === 'city' ? contactCity(contact)
+                : networkFindChip === 'role' ? inferRole(contact)
+                : contactWarmth(contact);
+            if (current !== networkFindValue) return false;
+        }
+        if (!query) return true;
+        return contactHaystack(contact).includes(query);
+    }
+
+    function renderNetworkFind() {
+        const chips = document.getElementById('networkFindChips');
+        const values = document.getElementById('networkFindValues');
+        const results = document.getElementById('networkFindResults');
+        const input = document.getElementById('networkFindInput');
+        if (!results) return;
+        chips?.querySelectorAll('[data-find-chip]').forEach((button) => {
+            button.classList.toggle('is-active', button.dataset.findChip === networkFindChip);
+        });
+        if (values) {
+            if (!networkFindChip) {
+                values.classList.add('hidden');
+                values.innerHTML = '';
+            } else {
+                values.classList.remove('hidden');
+                values.innerHTML = findFacetValues(networkFindChip).map(([value, count]) => `
+                    <button type="button" class="chip-btn${networkFindValue === value ? ' is-active' : ''}" data-find-value="${escapeHtml(value)}">${escapeHtml(value)} · ${count}</button>
+                `).join('') || '<p class="network-empty-copy">No values on these cards yet.</p>';
+                values.querySelectorAll('[data-find-value]').forEach((button) => {
+                    button.addEventListener('click', () => {
+                        networkFindValue = networkFindValue === button.dataset.findValue ? '' : button.dataset.findValue;
+                        renderNetworkFind();
+                    });
+                });
+            }
+        }
+        const query = (input?.value || '').trim().toLowerCase();
+        if (!query && !networkFindValue) {
+            results.innerHTML = '<p class="network-empty-copy">Type a need or pick a filter to find the right person.</p>';
+            return;
+        }
+        const matches = contactsData.filter((contact) => contactMatchesFind(contact, query)).slice(0, 12);
+        if (!matches.length) {
+            results.innerHTML = '<p class="network-empty-copy">No one in your cards matches that yet.</p>';
+            return;
+        }
+        results.innerHTML = matches.map((contact) => networkPersonMarkup(contact, [displayIndustry(contact), contactCity(contact)].filter(Boolean).join(' · '))).join('');
+        bindNetworkPersonActions(results);
+    }
+
+    function renderNetworkCompanies() {
+        const root = document.getElementById('networkCompanies');
+        if (!root) return;
+        const groups = new Map();
+        contactsData.forEach((contact) => {
+            const company = (contact.company || '').trim();
+            if (!company) return;
+            if (!groups.has(company)) groups.set(company, []);
+            groups.get(company).push(contact);
+        });
+        const clusters = Array.from(groups.entries())
+            .filter(([, people]) => people.length >= 2)
+            .sort((a, b) => b[1].length - a[1].length)
+            .slice(0, 8);
+        if (!clusters.length) {
+            root.innerHTML = '<p class="network-empty-copy">When two cards share a company, they will group here for introductions.</p>';
+            return;
+        }
+        root.innerHTML = clusters.map(([company, people]) => `
+            <div class="network-group">
+                <button type="button" class="network-group__head network-person" data-company-toggle="${escapeHtml(company)}">
+                    <span>
+                        <strong class="network-group__title">${escapeHtml(company)}</strong>
+                        <em class="network-group__meta">${people.length} people · tap to open</em>
+                    </span>
+                </button>
+                <div class="network-group__people hidden">
+                    ${people.map((contact) => networkPersonMarkup(contact, inferRole(contact))).join('')}
+                </div>
+            </div>
+        `).join('');
+        root.querySelectorAll('[data-company-toggle]').forEach((button) => {
+            button.addEventListener('click', () => {
+                const people = button.parentElement?.querySelector('.network-group__people');
+                people?.classList.toggle('hidden');
+            });
+        });
+        bindNetworkPersonActions(root);
+    }
+
+    function formatBucketDay(date) {
+        return date.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+    }
+
+    function renderNetworkBuckets() {
+        const root = document.getElementById('networkBuckets');
+        if (!root) return;
+        const referred = referredContactKeys();
+        const recent = [];
+        const byDay = new Map();
+        contactsData.forEach((contact) => {
+            const age = daysSinceAdded(contact);
+            if (age === null || age > 14) return;
+            const date = new Date(contact.dateAdded || contact.createdAt);
+            const key = Number.isNaN(date.getTime()) ? 'Recent' : formatBucketDay(date);
+            if (!byDay.has(key)) byDay.set(key, []);
+            byDay.get(key).push(contact);
+        });
+        byDay.forEach((people, label) => recent.push({ label, people, note: `${people.length} card${people.length === 1 ? '' : 's'} from this day` }));
+
+        const cold = contactsData.filter((contact) => {
+            const age = daysSinceAdded(contact);
+            return age !== null && age >= 30 && !String(contact.notes || '').trim() && !contact.followUpDate && !contactWasReferred(contact, referred);
+        });
+
+        const tagGroups = new Map();
+        contactsData.forEach((contact) => {
+            contactTags(contact).forEach((tag) => {
+                if (!tagGroups.has(tag)) tagGroups.set(tag, []);
+                tagGroups.get(tag).push(contact);
+            });
+        });
+        const tagged = Array.from(tagGroups.entries())
+            .filter(([, people]) => people.length >= 2)
+            .sort((a, b) => b[1].length - a[1].length)
+            .slice(0, 4)
+            .map(([tag, people]) => ({ label: tag, people, note: `${people.length} cards tagged ${tag}` }));
+
+        const groups = [...recent, ...tagged];
+        if (cold.length) groups.push({ label: 'Going cold', people: cold, note: 'Saved 30+ days ago, with no notes or reminder' });
+
+        if (!groups.length) {
+            root.innerHTML = '<p class="network-empty-copy">Cards from the last two weeks, shared tags, and unused contacts will group here.</p>';
+            return;
+        }
+        root.innerHTML = groups.map((group, index) => `
+            <div class="network-group">
+                <button type="button" class="network-group__head network-person" data-bucket-toggle="${index}">
+                    <span>
+                        <strong class="network-group__title">${escapeHtml(group.label)}</strong>
+                        <em class="network-group__meta">${escapeHtml(group.note)}</em>
+                    </span>
+                </button>
+                <div class="network-group__people hidden">
+                    ${group.people.map((contact) => networkPersonMarkup(contact, contactWasReferred(contact, referred) ? 'Already referred' : '')).join('')}
+                </div>
+            </div>
+        `).join('');
+        root.querySelectorAll('[data-bucket-toggle]').forEach((button) => {
+            button.addEventListener('click', () => {
+                button.parentElement?.querySelector('.network-group__people')?.classList.toggle('hidden');
+            });
+        });
+        bindNetworkPersonActions(root);
+    }
+
+    function scoreReferralMatch(contact, tokens) {
+        const fields = [
+            [displayIndustry(contact), 4],
+            [displaySpecialty(contact), 4],
+            [contact.title, 3],
+            [contact.notes, 3],
+            [contactTags(contact).join(' '), 3],
+            [contact.department, 2],
+            [inferRole(contact), 2],
+            [contact.company, 2],
+            [contactCity(contact), 2],
+            [contact.address, 1]
+        ];
+        let score = 0;
+        const hits = [];
+        tokens.forEach((token) => {
+            fields.forEach(([value, weight]) => {
+                if (String(value || '').toLowerCase().includes(token)) {
+                    score += weight;
+                    if (!hits.includes(token)) hits.push(token);
+                }
+            });
+        });
+        return { score, hits };
+    }
+
+    function renderNetworkMatches(query) {
+        const root = document.getElementById('networkMatchResults');
+        if (!root) return;
+        const stop = new Set(['the', 'and', 'for', 'with', 'from', 'who', 'can', 'need', 'work', 'job', 'someone']);
+        const tokens = String(query || '').toLowerCase().split(/[^a-z0-9+]+/).filter((token) => token.length > 2 && !stop.has(token));
+        if (!tokens.length) {
+            root.innerHTML = '<p class="network-empty-copy">Describe the job, trade, or city to rank people you can refer.</p>';
+            return;
+        }
+        const ranked = contactsData
+            .map((contact) => ({ contact, ...scoreReferralMatch(contact, tokens) }))
+            .filter((item) => item.score > 0)
+            .sort((a, b) => b.score - a.score)
+            .slice(0, 6);
+        if (!ranked.length) {
+            root.innerHTML = '<p class="network-empty-copy">No saved card matches that need yet. Scan someone who can do the work.</p>';
+            return;
+        }
+        root.innerHTML = ranked.map((item) => networkPersonMarkup(
+            item.contact,
+            `Matched ${item.hits.slice(0, 3).join(', ')}`
+        )).join('');
+        bindNetworkPersonActions(root);
+    }
+
+    function renderNetworkGaps() {
+        const root = document.getElementById('networkGaps');
+        if (!root) return;
+        const gaps = [];
+        const industries = {};
+        const roles = {};
+        contactsData.forEach((contact) => {
+            const industry = displayIndustry(contact);
+            industries[industry] = (industries[industry] || 0) + 1;
+            const role = inferRole(contact);
+            roles[role] = (roles[role] || 0) + 1;
+        });
+        const ranked = Object.entries(industries).sort((a, b) => b[1] - a[1]);
+        const complements = {
+            Electrical: ['HVAC', 'Construction', 'Architecture & Design', 'Plumbing'],
+            Construction: ['Electrical', 'Plumbing', 'HVAC', 'Architecture & Design'],
+            Plumbing: ['Electrical', 'Construction', 'HVAC'],
+            HVAC: ['Electrical', 'Construction', 'Plumbing'],
+            'Architecture & Design': ['Construction', 'Real Estate'],
+            Manufacturing: ['Electrical', 'Transportation', 'Consulting'],
+            Technology: ['Finance', 'Consulting', 'Media']
+        };
+        if (ranked[0]) {
+            const [top, count] = ranked[0];
+            const share = Math.round((count / contactsData.length) * 100);
+            if (share >= 45) {
+                gaps.push({
+                    title: `${top} is most of the book`,
+                    text: `${count} of ${contactsData.length} cards sit there. Scan people who buy from or work beside ${top}.`
+                });
+            }
+            (complements[top] || []).forEach((need) => {
+                if (!industries[need]) {
+                    gaps.push({
+                        title: `No ${need} cards yet`,
+                        text: `You already know ${top} people. A ${need} contact would make referrals easier.`
+                    });
+                }
+            });
+        }
+        if ((roles.Leadership || 0) === 0 && contactsData.length >= 3) {
+            gaps.push({
+                title: 'No owners or directors yet',
+                text: 'Most cards are working roles. A decision maker helps you pass bigger jobs.'
+            });
+        }
+        const missingFollow = contactsData.filter((contact) => {
+            const age = daysSinceAdded(contact);
+            return age !== null && age <= 14 && !contact.followUpDate;
+        }).length;
+        if (missingFollow) {
+            gaps.push({
+                title: `${missingFollow} recent card${missingFollow === 1 ? '' : 's'} with no follow-up`,
+                text: 'Set a reminder while the conversation is still warm.'
+            });
+        }
+        if (!gaps.length) {
+            gaps.push({
+                title: 'The mix is usable',
+                text: 'Keep scanning people outside your strongest industry so Network can match more referrals.'
+            });
+        }
+        root.innerHTML = gaps.slice(0, 4).map((gap) => `
+            <div class="network-gap">
+                <strong>${escapeHtml(gap.title)}</strong>
+                <p class="network-empty-copy">${escapeHtml(gap.text)}</p>
+            </div>
+        `).join('');
+    }
+
+    function showNetworkEmpty(isEmpty) {
+        document.getElementById('networkEmpty')?.classList.toggle('hidden', !isEmpty);
+        document.getElementById('networkDesk')?.classList.toggle('hidden', isEmpty);
+    }
+
+    async function ensureNetworkReferrals() {
+        if (networkReferralsTried || !userId) return;
+        networkReferralsTried = true;
+        try {
+            const response = await fetch(`${API_URL}/referrals`, {
+                headers: authHeaders(),
+                credentials: 'include',
+            });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) return;
+            referralsCache = {
+                given: Array.isArray(data.given) ? data.given : [],
+                received: Array.isArray(data.received) ? data.received : [],
+            };
+            if (!networkContent.classList.contains('hidden')) renderNetworkDesk();
+        } catch (error) {
+            console.warn('Network referrals skipped:', error);
+        }
+    }
+
+    function renderNetworkDesk() {
+        if (!document.getElementById('networkDesk')) return;
+        applyLocalCategories();
+        if (!contactsData.length) {
+            showNetworkEmpty(true);
+            renderNetworkPulse();
+            return;
+        }
+        showNetworkEmpty(false);
+        renderNetworkPulse();
+        renderNetworkDoNext();
+        renderNetworkFind();
+        renderNetworkCompanies();
+        renderNetworkBuckets();
+        const matchQuery = document.getElementById('networkMatchInput')?.value || '';
+        if (matchQuery.trim()) renderNetworkMatches(matchQuery);
+        else {
+            const matchRoot = document.getElementById('networkMatchResults');
+            if (matchRoot && !matchRoot.dataset.ready) {
+                matchRoot.innerHTML = '<p class="network-empty-copy">Describe the job, trade, or city to rank people you can refer.</p>';
+                matchRoot.dataset.ready = '1';
+            }
+        }
+        renderNetworkGaps();
+        ensureNetworkReferrals();
+        const map = document.getElementById('networkMapDetails');
+        if (map?.open) updateNetworkVisualization();
+    }
+
+    function bindNetworkDesk() {
+        if (networkDeskBound) return;
+        networkDeskBound = true;
+        document.getElementById('networkEmptyScanBtn')?.addEventListener('click', startNetworkScan);
+        document.getElementById('networkGapScanBtn')?.addEventListener('click', startNetworkScan);
+        document.getElementById('networkFindInput')?.addEventListener('input', () => renderNetworkFind());
+        document.getElementById('networkFindChips')?.addEventListener('click', (event) => {
+            const button = event.target.closest('[data-find-chip]');
+            if (!button) return;
+            const chip = button.dataset.findChip;
+            if (networkFindChip === chip) {
+                networkFindChip = '';
+                networkFindValue = '';
+            } else {
+                networkFindChip = chip;
+                networkFindValue = '';
+            }
+            renderNetworkFind();
+        });
+        document.getElementById('networkMatchForm')?.addEventListener('submit', (event) => {
+            event.preventDefault();
+            const matchRoot = document.getElementById('networkMatchResults');
+            if (matchRoot) matchRoot.dataset.ready = '1';
+            renderNetworkMatches(document.getElementById('networkMatchInput')?.value || '');
+        });
+        document.getElementById('networkMapDetails')?.addEventListener('toggle', (event) => {
+            if (event.currentTarget.open) updateNetworkVisualization();
+        });
+    }
+
+    function buildNetworkTree(contacts, mode) {
+        const groups = new Map();
+        contacts.forEach((contact) => {
+            const industry = displayIndustry(contact);
+            const specialty = displaySpecialty(contact);
+            const role = inferRole(contact);
+            const innerKey = mode === 'role' ? role : industry;
+            const outerKey = mode === 'role' ? industry : specialty;
+            if (!groups.has(innerKey)) groups.set(innerKey, new Map());
+            const bucket = groups.get(innerKey);
+            if (!bucket.has(outerKey)) bucket.set(outerKey, []);
+            bucket.get(outerKey).push({
+                cardId: contact.cardId,
+                name: contact.name || 'Unnamed',
+                title: contact.title || '',
+                specialty
+            });
+        });
+        return {
+            name: 'You',
+            children: Array.from(groups.entries()).map(([inner, buckets]) => ({
+                name: inner,
+                children: Array.from(buckets.entries()).map(([outer, people]) => ({
+                    name: outer,
+                    value: people.length,
+                    people
+                }))
+            }))
+        };
+    }
+
+    function peopleInNode(node) {
+        const leaves = node.leaves ? node.leaves() : [node];
+        const seen = new Set();
+        const people = [];
+        leaves.forEach((leaf) => {
+            (leaf.data.people || []).forEach((person) => {
+                if (!person || seen.has(person.cardId)) return;
+                seen.add(person.cardId);
+                people.push(person);
+            });
+        });
+        return people;
+    }
+
+    function renderNetworkSlice(node) {
+        const detail = document.getElementById('networkSliceDetail');
+        if (!detail) return;
+        if (!node || node.depth === 0) {
+            detail.classList.add('hidden');
+            detail.innerHTML = '';
+            return;
+        }
+        const people = peopleInNode(node);
+        const parent = node.depth > 1 && node.parent ? node.parent.data.name : '';
+        const title = parent ? `${parent} · ${node.data.name}` : node.data.name;
+        detail.classList.remove('hidden');
+        detail.innerHTML = `
+            <div class="network-slice__head">
+                <strong>${escapeHtml(title)}</strong>
+                <span>${people.length} contact${people.length === 1 ? '' : 's'}</span>
+            </div>
+            ${people.map((person) => `
+                <button type="button" class="network-person" data-card="${escapeHtml(person.cardId)}">
+                    <span>
+                        <strong>${escapeHtml(person.name || 'Unnamed')}</strong>
+                        <em>${escapeHtml(person.title || person.specialty || '')}</em>
+                    </span>
+                </button>
+            `).join('')}
+        `;
+        detail.querySelectorAll('[data-card]').forEach((button) => {
+            button.addEventListener('click', () => {
+                const contact = contactsData.find((item) => item.cardId === button.dataset.card);
+                if (contact) openContactDetail(contact);
+            });
+        });
+    }
+
+    function renderNetworkLegend(nodes) {
+        const legend = document.getElementById('networkLegend');
+        if (!legend) return;
+        legend.innerHTML = nodes.filter((node) => node.depth === 1).map((node) => `
+            <span class="network-legend__item">
+                <i class="network-legend__swatch" style="background:${networkColor(node.data.name)}"></i>
+                ${escapeHtml(node.data.name)} · ${node.value}
+            </span>
+        `).join('');
+    }
+
+    function updateNetworkVisualization() {
+        const networkContainer = document.getElementById('networkGraph');
+        if (!networkContainer) return;
+
+        try {
+            if (window.currentSimulation) {
+                try { window.currentSimulation.stop(); } catch (error) { /* previous force layout */ }
+                window.currentSimulation = null;
+            }
+            networkContainer.innerHTML = '';
+            const legend = document.getElementById('networkLegend');
+            const detail = document.getElementById('networkSliceDetail');
+
+            if (!contactsData || contactsData.length === 0) {
+                networkContainer.innerHTML = '<div class="network-empty">Save a card to see how your network splits by industry.</div>';
+                if (legend) legend.innerHTML = '';
+                if (detail) {
+                    detail.classList.add('hidden');
+                    detail.innerHTML = '';
+                }
+                updateCompanyDistributionChart();
+                updateIndustryInsightsChart();
+                return;
+            }
+
+            applyLocalCategories();
+            if (typeof d3 === 'undefined') {
+                networkContainer.innerHTML = '<div class="network-empty">The map is still loading.</div>';
+                return;
+            }
+
+            const mode = document.getElementById('networkViewType')?.value === 'role' ? 'role' : 'industry';
+            const width = networkContainer.clientWidth || 360;
+            const height = networkContainer.clientHeight || 380;
+            const radius = Math.max(120, Math.min(width, height) / 2 - 12);
+
+            const root = d3.hierarchy(buildNetworkTree(contactsData, mode))
+                .sum((item) => item.value || 0)
+                .sort((a, b) => b.value - a.value);
+            d3.partition().size([2 * Math.PI, radius])(root);
+
+            const arc = d3.arc()
+                .startAngle((item) => item.x0 - Math.PI / 2)
+                .endAngle((item) => item.x1 - Math.PI / 2)
+                .padAngle(0.012)
+                .padRadius(radius / 2)
+                .innerRadius((item) => item.y0)
+                .outerRadius((item) => Math.max(item.y0, item.y1 - 2));
+
+            const svg = d3.select(networkContainer)
+                .append('svg')
+                .attr('viewBox', [-width / 2, -height / 2, width, height])
+                .attr('role', 'img')
+                .attr('aria-label', mode === 'role'
+                    ? 'Network split by role, then industry'
+                    : 'Network split by industry, then specialty');
+
+            const slices = svg.append('g');
+            const ring = root.descendants().filter((item) => item.depth > 0);
+            const paths = slices.selectAll('path')
+                .data(ring)
+                .join('path')
+                .attr('d', arc)
+                .attr('fill', (item) => {
+                    let ancestor = item;
+                    while (ancestor.depth > 1) ancestor = ancestor.parent;
+                    const color = d3.color(networkColor(ancestor.data.name)) || d3.color('#7eb6ff');
+                    return item.depth === 1 ? color.formatHex() : color.brighter(0.65).formatHex();
+                })
+                .attr('stroke', '#12151f')
+                .attr('stroke-width', 2)
+                .style('cursor', 'pointer');
+
+            paths.append('title')
+                .text((item) => {
+                    const parent = item.depth > 1 && item.parent ? `${item.parent.data.name} · ` : '';
+                    return `${parent}${item.data.name}: ${item.value} contact${item.value === 1 ? '' : 's'}`;
+                });
+
+            slices.selectAll('text')
+                .data(ring.filter((item) => (item.x1 - item.x0) > 0.28))
+                .join('text')
+                .attr('transform', (item) => {
+                    const [x, y] = arc.centroid(item);
+                    return `translate(${x},${y})`;
+                })
+                .attr('text-anchor', 'middle')
+                .attr('dy', '0.35em')
+                .attr('fill', '#f7f4ee')
+                .attr('font-size', (item) => (item.depth === 1 ? 12 : 10))
+                .attr('font-weight', 650)
+                .style('pointer-events', 'none')
+                .text((item) => {
+                    const max = (item.x1 - item.x0) > 0.7 ? 18 : 12;
+                    const name = item.data.name || '';
+                    return name.length > max ? `${name.slice(0, max - 1)}…` : name;
+                });
+
+            const hole = root.y1 * 0.92;
+            const center = svg.append('g').style('cursor', 'pointer');
+            center.append('circle')
+                .attr('r', hole)
+                .attr('fill', '#12151f')
+                .attr('stroke', 'rgba(255,255,255,0.14)');
+            center.append('text')
+                .attr('text-anchor', 'middle')
+                .attr('dy', '-0.15em')
+                .attr('fill', '#f5f7ff')
+                .attr('font-size', '16px')
+                .attr('font-weight', 700)
+                .text('You');
+            center.append('text')
+                .attr('text-anchor', 'middle')
+                .attr('dy', '1.25em')
+                .attr('fill', 'rgba(235,240,255,0.62)')
+                .attr('font-size', '12px')
+                .text(`${contactsData.length} card${contactsData.length === 1 ? '' : 's'}`);
+
+            function paintSelection() {
+                paths.attr('opacity', (item) => {
+                    if (!window.networkSelection) return 1;
+                    return window.networkSelection === item ? 1 : 0.38;
+                }).attr('stroke', (item) => (window.networkSelection === item ? '#f5f7ff' : '#12151f'));
+            }
+
+            paths.on('click', (event, item) => {
+                event.stopPropagation();
+                window.networkSelection = window.networkSelection === item ? null : item;
+                renderNetworkSlice(window.networkSelection);
+                paintSelection();
+            });
+            center.on('click', (event) => {
+                event.stopPropagation();
+                window.networkSelection = null;
+                renderNetworkSlice(null);
+                paintSelection();
+            });
+            svg.on('click', () => {
+                window.networkSelection = null;
+                renderNetworkSlice(null);
+                paintSelection();
+            });
+
+            renderNetworkLegend(root.descendants());
+            renderNetworkSlice(null);
+            window.networkSelection = null;
+            window.currentNetworkSvg = svg;
+        } catch (error) {
+            console.error('Error updating network visualization:', error);
+            networkContainer.innerHTML = '<div class="network-empty">The industry map could not be drawn.</div>';
+        }
+    }
+
+    if (!networkControlsBound) {
+        networkControlsBound = true;
+        document.getElementById('networkViewType')?.addEventListener('change', () => {
+            window.networkSelection = null;
+            updateNetworkVisualization();
+        });
+        document.getElementById('fullscreenNetworkBtn')?.addEventListener('click', toggleFullscreenNetwork);
+        bindNetworkDesk();
+    };
 
     // Drag function for nodes
     function drag(simulation) {
@@ -3770,7 +5061,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Function to toggle fullscreen network view
     function toggleFullscreenNetwork() {
-        const container = document.getElementById('networkGraph').closest('.bg-white');
+        const container = document.getElementById('networkGraph')?.closest('.bg-white');
+        if (!container) return;
         
         function handleResize() {
             if (container.classList.contains('fullscreen')) {
@@ -3814,24 +5106,13 @@ document.addEventListener('DOMContentLoaded', () => {
     // Function to update network analytics
     let isUpdatingAnalytics = false;
     function updateNetworkAnalytics(groupedContacts) {
-        if (!contactsData || contactsData.length === 0) return;
-        
         if (isUpdatingAnalytics) return;
         isUpdatingAnalytics = true;
         
         try {
-            // Update dashboard metrics
             updateDashboardMetrics();
-            
-            // Update key insights
-            updateKeyInsights(groupedContacts);
-            
-            // Update charts
-            updateCompanyDistributionChart(groupedContacts);
-            updateIndustryInsightsChart();
-            
-            // Update action items
-            updateActionItems(groupedContacts);
+            updateNetworkAssistantCopy();
+            renderNetworkDesk();
         } finally {
             isUpdatingAnalytics = false;
         }
@@ -3839,33 +5120,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Function to update dashboard metrics
     function updateDashboardMetrics() {
-        // Total contacts
-        const totalContacts = contactsData.length;
-        document.getElementById('totalContactsCount').textContent = totalContacts;
-        
-        // Calculate growth based on dateAdded
-        const now = new Date();
-        const lastMonth = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-        const newContactsThisMonth = contactsData.filter(contact => {
-            const dateAdded = new Date(contact.dateAdded || 0);
-            return dateAdded >= lastMonth;
-        }).length;
-        
-        // Calculate growth percentage
-        const previousMonthContacts = totalContacts - newContactsThisMonth;
-        const growthPercentage = previousMonthContacts > 0 
-            ? Math.round((newContactsThisMonth / previousMonthContacts) * 100)
-            : newContactsThisMonth > 0 ? 100 : 0;
-        
-        // Update growth metric
-        const growthText = newContactsThisMonth > 0 
-            ? `+${newContactsThisMonth} (${growthPercentage}%)`
-            : '0%';
-        document.getElementById('contactsGrowth').textContent = growthText + ' from last month';
-        
-        // Update industry filter options
         const uniqueIndustries = new Set(contactsData.map(c => c.industry).filter(Boolean));
         const industryFilter = document.getElementById('filterByIndustry');
+        if (!industryFilter) return;
         const currentValue = industryFilter.value;
         
         // Clear existing options except the first one
@@ -3888,63 +5145,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         updateTagFilterOptions();
         updateFollowUpHint();
-        
-        // Unique companies
-        const uniqueCompanies = new Set(contactsData.filter(c => c.company).map(c => c.company)).size || 0;
-        document.getElementById('uniqueCompaniesCount').textContent = uniqueCompanies;
-        
-        // Most common industry
-        const industries = contactsData.map(c => c.industry || 'Other');
-        const industryCounts = {};
-        industries.forEach(i => {
-            industryCounts[i] = (industryCounts[i] || 0) + 1;
-        });
-        
-        let topIndustry = 'None';
-        let topCount = 0;
-        
-        Object.entries(industryCounts).forEach(([industry, count]) => {
-            if (count > topCount) {
-                topIndustry = industry;
-                topCount = count;
-            }
-        });
-        
-        document.getElementById('topIndustry').textContent = 'Most common: ' + topIndustry;
-        
-        // Connection strength (based on company diversity)
-        let connectionStrength = 0;
-        if (totalContacts > 0) {
-            // Calculate as ratio of unique companies to contacts, scaled to 100
-            connectionStrength = Math.min(Math.round((uniqueCompanies / totalContacts) * 100), 100);
-        }
-        document.getElementById('connectionStrength').textContent = connectionStrength + '%';
-        
-        // Add tooltip for connection strength
-        const connectionStrengthElement = document.getElementById('connectionStrength').parentElement.parentElement;
-        connectionStrengthElement.setAttribute('data-tooltip', 'Connection Strength measures how diverse your network is across companies. It\'s calculated as the percentage of unique companies relative to your total contacts. Higher scores indicate a more diverse network.');
-        
-        // Connection tip
-        let connectionTip = 'Add more contacts to improve';
-        if (connectionStrength < 30) {
-            connectionTip = 'Try adding contacts from different companies';
-        } else if (connectionStrength < 70) {
-            connectionTip = 'Good diversity, keep expanding';
-        } else {
-            connectionTip = 'Excellent company diversity!';
-        }
-        document.getElementById('connectionTip').textContent = connectionTip;
-        
-        // Network reach (potential second-degree connections)
-        // Simple estimate: each contact could introduce you to ~5 people
-        const networkReach = totalContacts > 0 ? totalContacts * 5 : 0;
-        document.getElementById('networkReach').textContent = networkReach;
-        
-        // Add tooltip for network reach
-        const networkReachElement = document.getElementById('networkReach').parentElement.parentElement;
-        networkReachElement.setAttribute('data-tooltip', 'Network Reach estimates your potential second-degree connections. It assumes each contact could introduce you to approximately 5 new people. This gives you an idea of how far your network could potentially extend.');
-        
-        document.getElementById('reachMetric').textContent = 'Potential connections';
+        renderNetworkPulse();
     }
 
     // Function to update key insights
@@ -3953,95 +5154,45 @@ document.addEventListener('DOMContentLoaded', () => {
         const connectionOpportunitiesElement = document.getElementById('connectionOpportunities');
         const networkingRecommendationElement = document.getElementById('networkingRecommendation');
         
-        if (!contactsData || contactsData.length < 2) {
-            diversityScoreElement.textContent = 'Add more contacts to see diversity score';
-            connectionOpportunitiesElement.textContent = 'Add more contacts to see opportunities';
-            networkingRecommendationElement.textContent = 'Add more contacts to get personalized recommendations';
+        if (!contactsData || contactsData.length < 1) {
+            diversityScoreElement.textContent = 'Save a card to see how your industries mix.';
+            connectionOpportunitiesElement.textContent = 'Save a card to see where people cluster.';
+            networkingRecommendationElement.textContent = 'Save a few cards for a recommendation.';
             return;
         }
 
-        // Calculate network diversity
-        const companies = contactsData.filter(c => c.company).map(c => c.company);
-        const uniqueCompanies = new Set(companies);
-        const companyDiversity = companies.length > 0 ? uniqueCompanies.size / companies.length : 0;
-        
-        const industries = contactsData.map(c => c.industry || 'Other');
+        const industries = contactsData.map((contact) => displayIndustry(contact));
+        const specialties = contactsData.map((contact) => `${displayIndustry(contact)} · ${displaySpecialty(contact)}`);
         const uniqueIndustries = new Set(industries);
-        const industryDiversity = industries.length > 0 ? uniqueIndustries.size / industries.length : 0;
-        
-        // Calculate overall diversity score (weighted average)
-        const diversityScore = Math.round(((companyDiversity * 0.6) + (industryDiversity * 0.4)) * 100);
-        
-        // Update diversity score insight
-        let diversityText = '';
-        if (diversityScore < 30) {
-            diversityText = `Low diversity score (${diversityScore}%). Your network is concentrated in few companies/industries.`;
-        } else if (diversityScore < 70) {
-            diversityText = `Moderate diversity score (${diversityScore}%). You have a good balance of connections.`;
+        const industryCounts = {};
+        industries.forEach((industry) => {
+            industryCounts[industry] = (industryCounts[industry] || 0) + 1;
+        });
+        const specialtyCounts = {};
+        specialties.forEach((specialty) => {
+            specialtyCounts[specialty] = (specialtyCounts[specialty] || 0) + 1;
+        });
+        const sortedIndustries = Object.entries(industryCounts).sort((a, b) => b[1] - a[1]);
+        const sortedSpecialties = Object.entries(specialtyCounts).sort((a, b) => b[1] - a[1]);
+        const [topIndustry, topIndustryCount] = sortedIndustries[0];
+        const industryShare = Math.round((topIndustryCount / contactsData.length) * 100);
+        const [topSpecialty, topSpecialtyCount] = sortedSpecialties[0];
+
+        diversityScoreElement.textContent = uniqueIndustries.size === 1
+            ? `Every card is in ${topIndustry}.`
+            : `${uniqueIndustries.size} industries. ${topIndustry} is the largest, at ${industryShare}%.`;
+
+        connectionOpportunitiesElement.textContent = topSpecialtyCount > 1
+            ? `${topSpecialtyCount} cards sit in ${topSpecialty}. That is the tightest cluster to reconnect with.`
+            : `Specialties are spread out. ${topSpecialty} is one place to start.`;
+
+        if (industryShare >= 70 && sortedIndustries.length > 1) {
+            networkingRecommendationElement.textContent = `${topIndustry} covers most of the map. ${sortedIndustries[1][0]} is the next group to grow.`;
+        } else if (uniqueIndustries.size >= 3) {
+            networkingRecommendationElement.textContent = 'The mix already crosses several industries. Deepen the specialty you want more of.';
         } else {
-            diversityText = `High diversity score (${diversityScore}%)! Your network spans many companies and industries.`;
+            networkingRecommendationElement.textContent = `Add cards outside ${topIndustry} if you want a wider map.`;
         }
-        diversityScoreElement.textContent = diversityText;
-        
-        // Add tooltip for diversity score
-        const diversityScoreContainer = document.getElementById('diversityScore').parentElement;
-        diversityScoreContainer.setAttribute('data-tooltip', 'Diversity Score is a comprehensive measure that considers both company and industry diversity. It\'s calculated as a weighted average: 60% based on company diversity and 40% based on industry diversity. A higher score indicates a well-rounded network.');
-        
-        // Connection opportunities
-        let opportunitiesText = '';
-        if (uniqueCompanies.size > 1) {
-            // Find companies with multiple contacts
-            const companyCounts = {};
-            companies.forEach(company => {
-                companyCounts[company] = (companyCounts[company] || 0) + 1;
-            });
-            
-            const strongCompanies = Object.entries(companyCounts)
-                .filter(([_, count]) => count > 1)
-                .sort((a, b) => b[1] - a[1]);
-            
-            if (strongCompanies.length > 0) {
-                const [topCompany, count] = strongCompanies[0];
-                opportunitiesText = `You have ${count} contacts at ${topCompany}. This could be a strong connection point for new opportunities.`;
-            } else {
-                opportunitiesText = `You have contacts across ${uniqueCompanies.size} different companies. Consider deepening relationships at key organizations.`;
-            }
-        } else if (uniqueCompanies.size === 1) {
-            opportunitiesText = `All your contacts are at ${Array.from(uniqueCompanies)[0]}. Consider expanding to other companies.`;
-        } else {
-            opportunitiesText = `Add company information to your contacts to see connection opportunities.`;
-        }
-        connectionOpportunitiesElement.textContent = opportunitiesText;
-        
-        // Networking recommendation
-        let recommendationText = '';
-        if (contactsData.length >= 5) {
-            // Find most common industry
-            const industryCounts = {};
-            industries.forEach(industry => {
-                industryCounts[industry] = (industryCounts[industry] || 0) + 1;
-            });
-            
-            const sortedIndustries = Object.entries(industryCounts)
-                .sort((a, b) => b[1] - a[1]);
-            
-            if (sortedIndustries.length > 0) {
-                const [topIndustry, _] = sortedIndustries[0];
-                
-                if (industryDiversity < 0.3) {
-                    recommendationText = `Your network is concentrated in ${topIndustry}. Consider expanding to related industries for more diverse opportunities.`;
-                } else if (uniqueCompanies.size < 3) {
-                    recommendationText = `Try connecting with more companies in the ${topIndustry} industry to strengthen your position.`;
-                } else {
-                    recommendationText = `You have a well-balanced network. Consider deepening relationships with key contacts.`;
-                }
-            } else {
-                recommendationText = `Add industry information to your contacts to get personalized recommendations.`;
-            }
-        } else {
-            recommendationText = `Add more contacts to get personalized recommendations.`;
-        }
-        networkingRecommendationElement.textContent = recommendationText;
     }
 
     // Function to update action items
@@ -4112,7 +5263,6 @@ document.addEventListener('DOMContentLoaded', () => {
         const topCompaniesContainer = document.getElementById('topCompanies');
         
         if (!companyChartContainer) {
-            console.error('Company chart container not found');
             return;
         }
 
@@ -4128,18 +5278,11 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             
             // If we don't have enough data, show a message instead (consistent with network visualization)
-            if (contactsData.length < 2) {
+            if (contactsData.length < 1) {
                 companyChartContainer.innerHTML = `
-                    <div class="flex items-center justify-center h-64 text-gray-500">
-                        Add at least 2 contacts to see company distribution
-                    </div>
+                    <div class="network-empty">Save a card to see specialties</div>
                 `;
-                
-                // Also update the companies list
-                if (topCompaniesContainer) {
-                    topCompaniesContainer.innerHTML = 
-                        '<div class="text-center py-4 text-gray-500">Add at least 2 contacts to see company information</div>';
-                }
+                if (topCompaniesContainer) topCompaniesContainer.innerHTML = '';
                 
                 return;
             }
@@ -4155,25 +5298,10 @@ document.addEventListener('DOMContentLoaded', () => {
             // Get the 2D context from the new canvas
             const ctx = canvas.getContext('2d');
             
-            // Get company counts
-            const companies = contactsData
-                .filter(c => c.company)
-                .map(c => c.company.trim());
-            
-            if (companies.length < 2) {
-                // Show message in HTML instead of canvas
-                companyChartContainer.innerHTML = `
-                    <div class="flex items-center justify-center h-64 text-gray-500">
-                        Add more contacts with company information
-                    </div>
-                `;
-                
-                // Also update the companies list
-                if (topCompaniesContainer) {
-                    topCompaniesContainer.innerHTML = 
-                        '<div class="text-center py-4 text-gray-500">Add more contacts with company information</div>';
-                }
-                
+            const companies = contactsData.map((contact) => displaySpecialty(contact));
+            if (!companies.length) {
+                companyChartContainer.innerHTML = '<div class="network-empty">Save a card to see specialties</div>';
+                if (topCompaniesContainer) topCompaniesContainer.innerHTML = '';
                 return;
             }
 
@@ -4193,21 +5321,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 datasets: [{
                     label: 'Contacts',
                     data: sortedCompanies.map(([_, count]) => count),
-                    backgroundColor: [
-                        'rgba(54, 162, 235, 0.6)',
-                        'rgba(255, 99, 132, 0.6)',
-                        'rgba(255, 206, 86, 0.6)',
-                        'rgba(75, 192, 192, 0.6)',
-                        'rgba(153, 102, 255, 0.6)'
-                    ],
-                    borderColor: [
-                        'rgba(54, 162, 235, 1)',
-                        'rgba(255, 99, 132, 1)',
-                        'rgba(255, 206, 86, 1)',
-                        'rgba(75, 192, 192, 1)',
-                        'rgba(153, 102, 255, 1)'
-                    ],
-                    borderWidth: 1
+                    backgroundColor: sortedCompanies.map(([name]) => networkColor(name)),
+                    borderWidth: 0,
+                    borderRadius: 8
                 }]
             };
             
@@ -4227,14 +5343,18 @@ document.addEventListener('DOMContentLoaded', () => {
                 type: 'bar',
                 data: chartData,
                 options: {
+                    indexAxis: 'y',
                     responsive: true,
                     maintainAspectRatio: false,
                     scales: {
-                        y: {
+                        x: {
                             beginAtZero: true,
-                            ticks: {
-                                precision: 0
-                            }
+                            ticks: { precision: 0, color: 'rgba(235,240,255,0.7)' },
+                            grid: { color: 'rgba(255,255,255,0.06)' }
+                        },
+                        y: {
+                            ticks: { color: 'rgba(235,240,255,0.78)' },
+                            grid: { display: false }
                         }
                     },
                     plugins: {
@@ -4247,7 +5367,8 @@ document.addEventListener('DOMContentLoaded', () => {
                                     return tooltipItems[0].label;
                                 },
                                 label: function(context) {
-                                    return `${context.parsed.y} contact${context.parsed.y !== 1 ? 's' : ''}`;
+                                    const count = context.parsed.x ?? context.parsed.y;
+                                    return `${count} contact${count !== 1 ? 's' : ''}`;
                                 }
                             }
                         }
@@ -4265,37 +5386,25 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
                 
                 // Add a header for the list
-                const header = document.createElement('div');
-                header.className = 'font-medium text-gray-700 mb-2';
-                header.textContent = 'Top Companies';
-                topCompaniesContainer.appendChild(header);
-                
-                // Create a container for the company list
                 const listContainer = document.createElement('div');
-                listContainer.className = 'space-y-2 max-h-40 overflow-y-auto pr-2';
+                listContainer.className = 'network-rank';
                 topCompaniesContainer.appendChild(listContainer);
-                
-                sortedCompanies.forEach(([company, count], index) => {
+                sortedCompanies.forEach(([specialty, count], index) => {
                     const percentage = Math.round((count / companies.length) * 100);
                     const item = document.createElement('div');
-                    item.className = 'flex items-center justify-between p-2 bg-gray-50 rounded-md';
+                    item.className = 'network-rank__row';
                     item.innerHTML = `
-                        <div class="flex items-center">
-                            <div class="w-3 h-3 rounded-full mr-2" style="background-color: ${chartData.datasets[0].backgroundColor[index]}"></div>
-                            <span class="font-medium">${company}</span>
-                        </div>
-                        <div class="flex items-center">
-                            <span class="mr-2">${count} contact${count !== 1 ? 's' : ''}</span>
-                            <span class="text-gray-500 text-sm">(${percentage}%)</span>
-                        </div>
+                        <span class="network-rank__label">
+                            <i class="network-rank__swatch" style="background:${chartData.datasets[0].backgroundColor[index]}"></i>
+                            <span>${escapeHtml(specialty)}</span>
+                        </span>
+                        <span class="network-rank__meta">${count} · ${percentage}%</span>
                     `;
                     listContainer.appendChild(item);
                 });
-                
-                // Add a note about what this means
-                const note = document.createElement('div');
-                note.className = 'text-sm text-gray-600 mt-3';
-                note.innerHTML = `<span class="font-medium">Insight:</span> ${sortedCompanies[0][0]} represents ${Math.round((sortedCompanies[0][1] / companies.length) * 100)}% of your network.`;
+                const note = document.createElement('p');
+                note.className = 'network-rank__note';
+                note.textContent = `${sortedCompanies[0][0]} is the largest specialty, ${Math.round((sortedCompanies[0][1] / companies.length) * 100)}% of your cards.`;
                 topCompaniesContainer.appendChild(note);
             }
         } catch (error) {
@@ -4312,7 +5421,6 @@ document.addEventListener('DOMContentLoaded', () => {
         const clusterStatsContainer = document.getElementById('clusterStats');
         
         if (!industryChartContainer) {
-            console.error('Industry chart container not found');
             return;
         }
 
@@ -4328,18 +5436,9 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             
             // If we don't have enough data, show a message instead (consistent with network visualization)
-            if (contactsData.length < 2) {
-                industryChartContainer.innerHTML = `
-                    <div class="flex items-center justify-center h-64 text-gray-500">
-                        Add at least 2 contacts to see industry insights
-                    </div>
-                `;
-                
-                // Also update the industry stats
-                if (clusterStatsContainer) {
-                    clusterStatsContainer.innerHTML = 
-                        '<div class="text-center py-4 text-gray-500">Add at least 2 contacts to see industry information</div>';
-                               }
+            if (contactsData.length < 1) {
+                industryChartContainer.innerHTML = '<div class="network-empty">Save a card to see industries</div>';
+                if (clusterStatsContainer) clusterStatsContainer.innerHTML = '';
                 
                 return;
             }
@@ -4356,9 +5455,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const ctx = canvas.getContext('2d');
             
             // Extract industries from contacts
-            const industries = contactsData.map(contact => 
-                contact.industry || "Unknown"
-            );
+            const industries = contactsData.map((contact) => displayIndustry(contact));
             
             // Count industries
             const industryCounts = {};
@@ -4376,25 +5473,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 datasets: [{
                     label: 'Contacts',
                     data: sortedIndustries.map(([_, count]) => count),
-                    backgroundColor: [
-                        'rgba(255, 99, 132, 0.6)',
-                        'rgba(54, 162, 235, 0.6)',
-                        'rgba(255, 206, 86, 0.6)',
-                        'rgba(75, 192, 192, 0.6)',
-                        'rgba(153, 102, 255, 0.6)',
-                        'rgba(255, 159, 64, 0.6)',
-                        'rgba(199, 199, 199, 0.6)'
-                    ],
-                    borderColor: [
-                        'rgba(255, 99, 132, 1)',
-                        'rgba(54, 162, 235, 1)',
-                        'rgba(255, 206, 86, 1)',
-                        'rgba(75, 192, 192, 1)',
-                        'rgba(153, 102, 255, 1)',
-                        'rgba(255, 159, 64, 1)',
-                        'rgba(199, 199, 199, 1)'
-                    ],
-                    borderWidth: 1
+                    backgroundColor: sortedIndustries.map(([name]) => networkColor(name)),
+                    borderColor: '#12151f',
+                    borderWidth: 2
                 }]
             };
             
@@ -4412,20 +5493,19 @@ document.addEventListener('DOMContentLoaded', () => {
             
             // Create new chart instance
             window.industryInsightsChart = new Chart(ctx, {
-                type: 'pie',
+                type: 'doughnut',
                 data: chartData,
                 options: {
                     responsive: true,
                     maintainAspectRatio: false,
-
+                    cutout: '62%',
                     plugins: {
                         legend: {
-                            position: 'right',
+                            position: 'bottom',
                             labels: {
-                                boxWidth: 12,
-                                font: {
-                                    size: 10
-                                }
+                                boxWidth: 10,
+                                color: 'rgba(235,240,255,0.78)',
+                                font: { size: 11 }
                             }
                         },
                         tooltip: {
@@ -4448,60 +5528,30 @@ document.addEventListener('DOMContentLoaded', () => {
                 clusterStatsContainer.innerHTML = '';
                 
                 // Add a header
-                const header = document.createElement('div');
-                header.className = 'font-medium text-gray-700 mb-2';
-                header.textContent = 'Industry Distribution';
-                clusterStatsContainer.appendChild(header);
-                
-                // Create a table for the industry stats
-                const table = document.createElement('table');
-                table.className = 'min-w-full divide-y divide-gray-200';
-                
-                // Create table header
-                const thead = document.createElement('thead');
-                thead.className = 'bg-gray-50';
-                thead.innerHTML = `
-                    <tr>
-                        <th scope="col" class="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Industry</th>
-                        <th scope="col" class="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Contacts</th>
-                        <th scope="col" class="px-3 py-2 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">%</th>
-                    </tr>
-                `;
-                table.appendChild(thead);
-                
-                // Create table body
-                const tbody = document.createElement('tbody');
-                tbody.className = 'bg-white divide-y divide-gray-200';
-                
                 const total = industries.length;
+                const list = document.createElement('div');
+                list.className = 'network-rank';
                 sortedIndustries.forEach(([industry, count], index) => {
                     const percentage = Math.round((count / total) * 100);
-                    const row = document.createElement('tr');
+                    const row = document.createElement('div');
+                    row.className = 'network-rank__row';
                     row.innerHTML = `
-                        <td class="px-3 py-2 whitespace-nowrap text-sm font-medium text-gray-900">${industry}</td>
-                        <td class="px-3 py-2 whitespace-nowrap text-sm text-gray-500">${count}</td>
-                        <td class="px-3 py-2 whitespace-nowrap text-sm text-gray-500">${percentage}%</td>
+                        <span class="network-rank__label">
+                            <i class="network-rank__swatch" style="background:${chartData.datasets[0].backgroundColor[index % chartData.datasets[0].backgroundColor.length]}"></i>
+                            <span>${escapeHtml(industry)}</span>
+                        </span>
+                        <span class="network-rank__meta">${count} · ${percentage}%</span>
                     `;
-                    tbody.appendChild(row);
+                    list.appendChild(row);
                 });
-                
-                table.appendChild(tbody);
-                clusterStatsContainer.appendChild(table);
-                
-                // Add insight
-                const insight = document.createElement('div');
-                insight.className = 'text-sm text-gray-600 mt-3';
-                
+                clusterStatsContainer.appendChild(list);
+                const insight = document.createElement('p');
+                insight.className = 'network-rank__note';
                 if (sortedIndustries.length > 1) {
-                    const primaryIndustry = sortedIndustries[0][0];
-                    const primaryPercentage = Math.round((sortedIndustries[0][1] / total) * 100);
-                    const secondaryIndustry = sortedIndustries[1][0];
-                    
-                    insight.innerHTML = `<span class="font-medium">Insight:</span> Your network is primarily in ${primaryIndustry} (${primaryPercentage}%), with ${secondaryIndustry} as a secondary focus.`;
+                    insight.textContent = `${sortedIndustries[0][0]} leads at ${Math.round((sortedIndustries[0][1] / total) * 100)}%, with ${sortedIndustries[1][0]} next.`;
                 } else if (sortedIndustries.length === 1) {
-                    insight.innerHTML = `<span class="font-medium">Insight:</span> Your network is entirely focused on the ${sortedIndustries[0][0]} industry.`;
+                    insight.textContent = `Every card is in ${sortedIndustries[0][0]}.`;
                 }
-                
                 clusterStatsContainer.appendChild(insight);
             }
         } catch (error) {
@@ -4576,6 +5626,799 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
+    function referralPublicUrl(id) {
+        return `${window.location.origin}/r/${encodeURIComponent(id)}`;
+    }
+
+    function referralShareText(referral) {
+        const contact = referral?.contact || {};
+        const role = [contact.title, contact.company].filter(Boolean).join(' · ');
+        const forLine = referral.forName ? ` for ${referral.forName}` : '';
+        const from = referral.fromUsername ? `From @${referral.fromUsername}` : 'Folio referral';
+        return [
+            `${from}${forLine}:`,
+            contact.name || contact.company || 'Business contact',
+            role,
+            contact.phone,
+            contact.email,
+            referral.note ? `Note: ${referral.note}` : '',
+            referralPublicUrl(referral.id),
+        ].filter(Boolean).join('\n');
+    }
+
+    function openReferModal(contact) {
+        if (!userId) {
+            showSignInModal();
+            return;
+        }
+        referDraftContact = contact;
+        const summary = document.getElementById('referContactSummary');
+        const role = [contact.title, contact.company].filter(Boolean).join(' · ');
+        if (summary) {
+            summary.textContent = [contact.name || 'Unnamed contact', role].filter(Boolean).join(' — ');
+        }
+        const forName = document.getElementById('referForName');
+        const note = document.getElementById('referNote');
+        const toUser = document.getElementById('referToUsername');
+        const err = document.getElementById('referError');
+        if (forName) forName.value = '';
+        if (note) note.value = '';
+        if (toUser) toUser.value = '';
+        err?.classList.add('hidden');
+        document.getElementById('referModal')?.classList.remove('hidden');
+    }
+
+    function closeReferModal() {
+        document.getElementById('referModal')?.classList.add('hidden');
+        referDraftContact = null;
+    }
+
+    async function createReferralPayload(requireUsername = false) {
+        if (!referDraftContact) throw new Error('Pick a contact first');
+        const note = document.getElementById('referNote')?.value.trim() || '';
+        const forName = document.getElementById('referForName')?.value.trim() || '';
+        const toUsername = document.getElementById('referToUsername')?.value.trim().replace(/^@/, '') || '';
+        if (!note) throw new Error('Add a short note about this referral');
+        if (requireUsername && !toUsername) throw new Error('Enter a Folio username');
+        const response = await fetch(`${API_URL}/referrals`, {
+            method: 'POST',
+            headers: authHeaders(),
+            credentials: 'include',
+            body: JSON.stringify({
+                note,
+                forName,
+                toUsername: requireUsername || toUsername ? toUsername : '',
+                contact: referDraftContact,
+            }),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || 'Could not create referral');
+        return data.referral;
+    }
+
+    async function shareReferralWhatsApp() {
+        const err = document.getElementById('referError');
+        err?.classList.add('hidden');
+        try {
+            const referral = await createReferralPayload(false);
+            const text = encodeURIComponent(referralShareText(referral));
+            window.open(`https://wa.me/?text=${text}`, '_blank', 'noopener');
+            showToast('Referral ready for WhatsApp', 'success');
+            closeReferModal();
+        } catch (error) {
+            if (err) {
+                err.textContent = error.message || 'Could not create referral';
+                err.classList.remove('hidden');
+            }
+        }
+    }
+
+    async function copyReferralLink() {
+        const err = document.getElementById('referError');
+        err?.classList.add('hidden');
+        try {
+            const referral = await createReferralPayload(false);
+            await copyTextToClipboard(referralShareText(referral));
+            showToast('Referral link copied', 'success');
+            closeReferModal();
+        } catch (error) {
+            if (err) {
+                err.textContent = error.message || 'Could not create referral';
+                err.classList.remove('hidden');
+            }
+        }
+    }
+
+    async function sendReferralInApp(event) {
+        event?.preventDefault?.();
+        const err = document.getElementById('referError');
+        err?.classList.add('hidden');
+        try {
+            const referral = await createReferralPayload(true);
+            showToast(`Sent to @${referral.toUsername}`, 'success');
+            closeReferModal();
+            openReferralsBoard('given');
+        } catch (error) {
+            if (err) {
+                err.textContent = error.message || 'Could not send referral';
+                err.classList.remove('hidden');
+            }
+        }
+    }
+
+    function renderReferralsList() {
+        const list = document.getElementById('referralsList');
+        if (!list) return;
+        const rows = referralsCache[referralsPane] || [];
+        if (!rows.length) {
+            list.innerHTML = `<p class="hero-sub" style="margin:18px 0 0;">No ${referralsPane} referrals yet.</p>`;
+            return;
+        }
+        list.innerHTML = '';
+        rows.forEach((item) => {
+            const contact = item.contact || {};
+            const role = [contact.title, contact.company].filter(Boolean).join(' · ');
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'referral-card';
+            btn.innerHTML = `
+                <div class="referral-card__top">
+                    <h4 class="referral-card__name">${escapeHtml(contact.name || contact.company || 'Referral')}</h4>
+                    <span class="referral-status">${escapeHtml(item.status || 'sent')}</span>
+                </div>
+                <p class="referral-card__meta">${escapeHtml([
+                    role,
+                    referralsPane === 'given'
+                        ? (item.toUsername ? `to @${item.toUsername}` : 'shared link')
+                        : (item.fromUsername ? `from @${item.fromUsername}` : ''),
+                    item.forName ? `for ${item.forName}` : '',
+                ].filter(Boolean).join(' · '))}</p>
+                ${item.note ? `<p class="referral-card__note">${escapeHtml(item.note)}</p>` : ''}
+            `;
+            btn.addEventListener('click', () => openReferralPublic(item.id, item));
+            list.appendChild(btn);
+        });
+    }
+
+    async function loadReferralsBoard(tab = 'received') {
+        if (!userId) {
+            showSignInModal();
+            return;
+        }
+        referralsPane = tab === 'given' ? 'given' : 'received';
+        document.querySelectorAll('[data-ref-tab]').forEach((el) => {
+            const active = el.getAttribute('data-ref-tab') === referralsPane;
+            el.classList.toggle('is-active', active);
+            el.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+        const list = document.getElementById('referralsList');
+        if (list) list.innerHTML = '<p class="hero-sub">Loading…</p>';
+        try {
+            const response = await fetch(`${API_URL}/referrals`, {
+                headers: authHeaders(),
+                credentials: 'include',
+            });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) throw new Error(data.error || 'Could not load referrals');
+            referralsCache = {
+                given: Array.isArray(data.given) ? data.given : [],
+                received: Array.isArray(data.received) ? data.received : [],
+            };
+            renderReferralsList();
+        } catch (error) {
+            if (list) list.innerHTML = `<p class="hero-sub">${escapeHtml(error.message || 'Could not load referrals')}</p>`;
+        }
+    }
+
+    function openReferralsBoard(tab = 'received') {
+        referralsPane = tab === 'given' ? 'given' : 'received';
+        switchToTab('referrals');
+    }
+
+    function closeReferralsBoard() {
+        // Referrals now live in the main dashboard tab.
+    }
+
+    function closeReferralPublic(replaceUrl = false) {
+        const view = document.getElementById('referralPublicView');
+        view?.classList.add('hidden');
+        view?.setAttribute('aria-hidden', 'true');
+        document.body.classList.remove('contact-detail-open');
+        if (window.location.pathname.startsWith('/r/')) {
+            if (replaceUrl) history.replaceState({}, '', '/');
+            else history.pushState({}, '', '/');
+        }
+    }
+
+    async function claimReferral(referralId) {
+        if (!userId) {
+            showSignInModal();
+            return;
+        }
+        const response = await fetch(`${API_URL}/referrals/${encodeURIComponent(referralId)}/claim`, {
+            method: 'POST',
+            headers: authHeaders(),
+            credentials: 'include',
+            body: JSON.stringify({}),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || 'Could not save referral');
+        if (data.contact) {
+            const normalized = normalizeSavedCard(data.contact);
+            const idx = contactsData.findIndex((item) => item.cardId === normalized.cardId);
+            if (idx >= 0) contactsData[idx] = normalized;
+            else contactsData.unshift(normalized);
+            filterAndSortContacts();
+        }
+        showToast('Saved to your Folio', 'success');
+        return data;
+    }
+
+    async function openReferralPublic(referralId, preloaded = null) {
+        const view = document.getElementById('referralPublicView');
+        const body = document.getElementById('referralPublicBody');
+        if (!view || !body) return;
+        body.innerHTML = '<p class="hero-sub">Loading referral…</p>';
+        view.classList.remove('hidden');
+        view.setAttribute('aria-hidden', 'false');
+        document.body.classList.add('contact-detail-open');
+        if (!window.location.pathname.startsWith(`/r/${referralId}`)) {
+            history.pushState({ folioReferral: referralId }, '', `/r/${encodeURIComponent(referralId)}`);
+        }
+        try {
+            let referral = preloaded;
+            if (!referral) {
+                const response = await fetch(`${API_URL}/referrals/${encodeURIComponent(referralId)}`, {
+                    headers: authHeaders(),
+                    credentials: 'include',
+                });
+                const data = await response.json().catch(() => ({}));
+                if (!response.ok) throw new Error(data.error || 'Referral not found');
+                referral = data.referral;
+            }
+            const contact = referral.contact || {};
+            const role = [contact.title, contact.company].filter(Boolean).join(' · ');
+            body.innerHTML = `
+                <p class="hero-sub" style="margin:0 0 8px;">${escapeHtml(referral.fromUsername ? `From @${referral.fromUsername}` : 'Folio referral')}${referral.forName ? escapeHtml(` · for ${referral.forName}`) : ''}</p>
+                <h2 style="margin:0 0 6px;color:#f5f7ff;">${escapeHtml(contact.name || contact.company || 'Business')}</h2>
+                ${role ? `<p class="hero-sub" style="margin:0 0 10px;">${escapeHtml(role)}</p>` : ''}
+                <div class="referral-public__note">${escapeHtml(referral.note || 'No note')}</div>
+                <div class="referral-public__actions">
+                    ${contact.phone ? `<a class="btn-luxury" href="tel:${encodeURIComponent(contact.phone)}"><span>Call</span></a>` : ''}
+                    ${contact.phone ? `<a class="chip-btn" target="_blank" rel="noopener" href="https://wa.me/${encodeURIComponent(String(contact.phone).replace(/[^\d+]/g, ''))}">WhatsApp them</a>` : ''}
+                    <button type="button" class="btn-luxury" id="referralClaimBtn"><span>Save to my Folio</span></button>
+                    <button type="button" class="chip-btn" id="referralCloseStatusBtn">Mark closed</button>
+                </div>
+            `;
+            body.querySelector('#referralClaimBtn')?.addEventListener('click', async () => {
+                try {
+                    await claimReferral(referral.id);
+                    closeReferralPublic(true);
+                    switchToTab('contacts');
+                } catch (error) {
+                    showToast(error.message || 'Could not save', 'error');
+                }
+            });
+            body.querySelector('#referralCloseStatusBtn')?.addEventListener('click', async () => {
+                if (!userId) {
+                    showSignInModal();
+                    return;
+                }
+                try {
+                    const response = await fetch(`${API_URL}/referrals/${encodeURIComponent(referral.id)}`, {
+                        method: 'PUT',
+                        headers: authHeaders(),
+                        credentials: 'include',
+                        body: JSON.stringify({ status: 'closed' }),
+                    });
+                    const data = await response.json().catch(() => ({}));
+                    if (!response.ok) throw new Error(data.error || 'Could not update');
+                    showToast('Marked closed', 'success');
+                } catch (error) {
+                    showToast(error.message || 'Could not update', 'error');
+                }
+            });
+        } catch (error) {
+            body.innerHTML = `<p class="hero-sub">${escapeHtml(error.message || 'Referral not found')}</p>`;
+        }
+    }
+
+    function maybeOpenReferralFromPath() {
+        const match = window.location.pathname.match(/^\/r\/([^/]+)\/?$/);
+        if (!match) return;
+        openReferralPublic(decodeURIComponent(match[1]));
+    }
+
+    document.getElementById('closeReferModal')?.addEventListener('click', closeReferModal);
+    document.getElementById('referModal')?.addEventListener('click', (event) => {
+        if (event.target?.id === 'referModal') closeReferModal();
+    });
+    document.getElementById('referWhatsAppBtn')?.addEventListener('click', shareReferralWhatsApp);
+    document.getElementById('referCopyBtn')?.addEventListener('click', copyReferralLink);
+    document.getElementById('referForm')?.addEventListener('submit', sendReferralInApp);
+    document.getElementById('referralsMenuBtn')?.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        closeAccountMenu();
+        openReferralsBoard('received');
+    });
+    document.getElementById('closeReferralPublic')?.addEventListener('click', () => closeReferralPublic(true));
+    document.querySelectorAll('[data-ref-tab]').forEach((el) => {
+        el.addEventListener('click', () => {
+            referralsPane = el.getAttribute('data-ref-tab') === 'given' ? 'given' : 'received';
+            document.querySelectorAll('[data-ref-tab]').forEach((btn) => {
+                const active = btn === el;
+                btn.classList.toggle('is-active', active);
+                btn.setAttribute('aria-selected', active ? 'true' : 'false');
+            });
+            renderReferralsList();
+        });
+    });
+
+    function formatBytes(n) {
+        const value = Number(n) || 0;
+        if (value < 1024) return `${value} B`;
+        if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
+        return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+    }
+
+    function renderAdminStats(stats) {
+        const el = document.getElementById('adminStats');
+        if (!el) return;
+        const items = [
+            ['Users', stats.users || 0],
+            ['Contacts', stats.contacts || 0],
+            ['Images', stats.cardImages || 0],
+            ['Image storage', formatBytes(stats.imageBytes || 0)],
+            ['Referrals', stats.referrals || 0],
+        ];
+        el.innerHTML = items.map(([label, value]) => `
+            <div class="admin-stat">
+                <span class="admin-stat__value">${escapeHtml(String(value))}</span>
+                <span class="admin-stat__label">${escapeHtml(label)}</span>
+            </div>
+        `).join('');
+    }
+
+    function adminContactKey(contact) {
+        return `${contact?.userId || ''}::${contact?.cardId || ''}`;
+    }
+
+    function adminContactHaystack(contact) {
+        const tags = Array.isArray(contact?.tags) ? contact.tags.join(' ') : (contact?.tags || '');
+        return [
+            contact?.name, contact?.title, contact?.company, contact?.department,
+            contact?.phone, contact?.email, contact?.website, contact?.address,
+            contact?.industry, contact?.specialty, contact?.notes, tags,
+            contact?.ownerUsername, contact?.ownerEmail, contact?.followUpDate,
+        ].join(' ').toLowerCase();
+    }
+
+    function fillAdminSelect(select, values, allLabel) {
+        if (!select) return;
+        const current = select.value;
+        select.innerHTML = `<option value="">${escapeHtml(allLabel)}</option>`;
+        values.forEach((value) => {
+            const option = document.createElement('option');
+            option.value = value;
+            option.textContent = value;
+            select.appendChild(option);
+        });
+        if (current && values.includes(current)) select.value = current;
+    }
+
+    function refreshAdminFilterOptions() {
+        const industries = [...new Set(adminContactsCache.map((c) => (c.industry || '').trim() || 'Uncategorized'))]
+            .sort((a, b) => a.localeCompare(b));
+        const specialties = [...new Set(adminContactsCache.map((c) => (c.specialty || '').trim()).filter(Boolean))]
+            .sort((a, b) => a.localeCompare(b));
+        fillAdminSelect(document.getElementById('adminFilterIndustry'), industries, 'All categories');
+        fillAdminSelect(document.getElementById('adminFilterSpecialty'), specialties, 'All specialties');
+        const userSelect = document.getElementById('adminFilterUser');
+        if (userSelect) {
+            const current = userSelect.value;
+            userSelect.innerHTML = '<option value="">All users</option>';
+            adminUsersCache.forEach((user) => {
+                const option = document.createElement('option');
+                option.value = user.id;
+                option.textContent = `@${user.username || 'user'}${user.email ? ` · ${user.email}` : ''}`;
+                userSelect.appendChild(option);
+            });
+            if (current && adminUsersCache.some((user) => user.id === current)) userSelect.value = current;
+        }
+    }
+
+    function adminFiltersActive() {
+        return Boolean(
+            (document.getElementById('adminContactSearch')?.value || '').trim()
+            || document.getElementById('adminFilterIndustry')?.value
+            || document.getElementById('adminFilterSpecialty')?.value
+            || document.getElementById('adminFilterUser')?.value
+        );
+    }
+
+    function getFilteredAdminContacts() {
+        const query = (document.getElementById('adminContactSearch')?.value || '').trim().toLowerCase();
+        const industry = document.getElementById('adminFilterIndustry')?.value || '';
+        const specialty = document.getElementById('adminFilterSpecialty')?.value || '';
+        const ownerId = document.getElementById('adminFilterUser')?.value || '';
+        const sortValue = document.getElementById('adminSortContacts')?.value || 'dateDesc';
+        const filtered = adminContactsCache.filter((contact) => {
+            if (industry && ((contact.industry || '').trim() || 'Uncategorized') !== industry) return false;
+            if (specialty && (contact.specialty || '') !== specialty) return false;
+            if (ownerId && contact.userId !== ownerId) return false;
+            if (query && !adminContactHaystack(contact).includes(query)) return false;
+            return true;
+        });
+        filtered.sort((a, b) => {
+            if (sortValue === 'nameAsc') return String(a.name || '').localeCompare(String(b.name || ''));
+            if (sortValue === 'companyAsc') return String(a.company || '').localeCompare(String(b.company || ''));
+            if (sortValue === 'ownerAsc') return String(a.ownerUsername || '').localeCompare(String(b.ownerUsername || ''));
+            const aDate = String(a.dateAdded || '');
+            const bDate = String(b.dateAdded || '');
+            return sortValue === 'dateAsc' ? aDate.localeCompare(bDate) : bDate.localeCompare(aDate);
+        });
+        return filtered;
+    }
+
+    function adminDetailValue(value) {
+        const text = Array.isArray(value) ? value.filter(Boolean).join(', ') : String(value || '').trim();
+        return text || '—';
+    }
+
+    function renderAdminContactDetail(contact) {
+        const panel = document.getElementById('adminContactDetail');
+        const title = document.getElementById('adminContactDetailTitle');
+        const body = document.getElementById('adminContactDetailBody');
+        const layout = document.querySelector('.admin-contacts-layout');
+        if (!panel || !body) return;
+        if (!contact) {
+            panel.classList.add('hidden');
+            layout?.classList.remove('has-detail');
+            adminSelectedContactKey = null;
+            return;
+        }
+        adminSelectedContactKey = adminContactKey(contact);
+        panel.classList.remove('hidden');
+        layout?.classList.add('has-detail');
+        if (title) title.textContent = contact.name || 'Contact details';
+        const photos = [];
+        if (contact.userId && contact.cardId) {
+            photos.push(`<img src="${API_URL}/admin/images/${encodeURIComponent(contact.userId)}/${encodeURIComponent(contact.cardId)}" alt="Front of ${escapeHtml(contact.name || 'card')}">`);
+            if (contact.hasBackImage) {
+                photos.push(`<img src="${API_URL}/admin/images/${encodeURIComponent(contact.userId)}/${encodeURIComponent(contact.cardId)}?side=back" alt="Back of ${escapeHtml(contact.name || 'card')}">`);
+            }
+        }
+        const rows = [
+            ['Owner', contact.ownerUsername ? `@${contact.ownerUsername}` : '—'],
+            ['Owner email', contact.ownerEmail],
+            ['Name', contact.name],
+            ['Title', contact.title],
+            ['Company', contact.company],
+            ['Department', contact.department],
+            ['Category', contact.industry],
+            ['Specialty', contact.specialty],
+            ['Phone', contact.phone],
+            ['Email', contact.email],
+            ['Website', contact.website],
+            ['Address', contact.address],
+            ['Tags', contact.tags],
+            ['Notes', contact.notes],
+            ['Follow-up', contact.followUpDate],
+            ['Date added', contact.dateAdded],
+            ['Card ID', contact.cardId],
+        ];
+        body.innerHTML = `
+            ${photos.length ? `<div class="admin-contact-photos">${photos.join('')}</div>` : ''}
+            <div class="admin-detail-grid">
+                ${rows.map(([label, value]) => `
+                    <div class="admin-detail-row">
+                        <span>${escapeHtml(label)}</span>
+                        <strong>${escapeHtml(adminDetailValue(value))}</strong>
+                    </div>
+                `).join('')}
+            </div>
+        `;
+        body.querySelectorAll('img').forEach((img) => {
+            img.addEventListener('error', () => img.remove());
+        });
+    }
+
+    function renderAdminContacts() {
+        const list = document.getElementById('adminContactsList');
+        const countEl = document.getElementById('adminContactsCount');
+        const clearBtn = document.getElementById('adminClearFilters');
+        if (!list) return;
+        const contacts = getFilteredAdminContacts();
+        if (countEl) {
+            countEl.textContent = `${contacts.length} of ${adminContactsCache.length} contact${adminContactsCache.length === 1 ? '' : 's'}`;
+        }
+        clearBtn?.classList.toggle('hidden', !adminFiltersActive());
+        if (!adminContactsCache.length) {
+            list.innerHTML = '<p class="hero-sub">No contacts saved yet.</p>';
+            renderAdminContactDetail(null);
+            return;
+        }
+        if (!contacts.length) {
+            list.innerHTML = '<p class="hero-sub">No contacts match this search or category.</p>';
+            renderAdminContactDetail(null);
+            return;
+        }
+        list.innerHTML = contacts.map((contact) => {
+            const key = adminContactKey(contact);
+            const category = [contact.industry, contact.specialty].filter(Boolean).join(' · ') || 'Uncategorized';
+            const role = [contact.title, contact.company].filter(Boolean).join(' · ') || 'No title or company';
+            return `
+                <button type="button" class="admin-contact-card${key === adminSelectedContactKey ? ' is-active' : ''}" data-admin-contact="${escapeHtml(key)}">
+                    <div class="admin-contact-card__top">
+                        <div>
+                            <p class="admin-contact-card__name">${escapeHtml(contact.name || 'Unnamed contact')}</p>
+                            <p class="admin-contact-card__meta">${escapeHtml(role)}</p>
+                            <p class="admin-contact-card__owner">@${escapeHtml(contact.ownerUsername || 'user')} · ${escapeHtml(contact.phone || contact.email || 'No phone or email')}</p>
+                        </div>
+                        <span class="admin-chip">${escapeHtml(category)}</span>
+                    </div>
+                </button>
+            `;
+        }).join('');
+        list.querySelectorAll('[data-admin-contact]').forEach((node) => {
+            node.addEventListener('click', () => {
+                const key = node.getAttribute('data-admin-contact');
+                const contact = adminContactsCache.find((row) => adminContactKey(row) === key);
+                renderAdminContactDetail(contact || null);
+                renderAdminContacts();
+            });
+        });
+        if (adminSelectedContactKey) {
+            const selected = contacts.find((row) => adminContactKey(row) === adminSelectedContactKey);
+            renderAdminContactDetail(selected || null);
+        }
+    }
+
+    function renderAdminUsers(users) {
+        const el = document.getElementById('adminUsers');
+        if (!el) return;
+        if (Array.isArray(users)) adminUsersCache = users;
+        const query = (document.getElementById('adminUserSearch')?.value || '').trim().toLowerCase();
+        const visible = adminUsersCache.filter((user) => {
+            if (!query) return true;
+            return `${user.username || ''} ${user.email || ''}`.toLowerCase().includes(query);
+        });
+        if (!adminUsersCache.length) {
+            el.innerHTML = '<p class="hero-sub">No users yet.</p>';
+            return;
+        }
+        if (!visible.length) {
+            el.innerHTML = '<p class="hero-sub">No users match that search.</p>';
+            return;
+        }
+        el.innerHTML = `
+            <div class="admin-table-wrap">
+                <table class="admin-table">
+                    <thead>
+                        <tr>
+                            <th>User</th>
+                            <th>Email</th>
+                            <th>Cards</th>
+                            <th>Images</th>
+                            <th>Refs</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        ${visible.map((user) => `
+                            <tr data-admin-user="${escapeHtml(user.id)}">
+                                <td>
+                                    <button type="button" class="admin-user-link" data-admin-user="${escapeHtml(user.id)}">
+                                        @${escapeHtml(user.username || 'user')}
+                                    </button>
+                                </td>
+                                <td>${escapeHtml(user.email || '—')}</td>
+                                <td>${escapeHtml(String(user.contactCount || 0))}</td>
+                                <td>${escapeHtml(String(user.imageCount || 0))}</td>
+                                <td>${escapeHtml(String((user.referralsGiven || 0) + (user.referralsReceived || 0)))}</td>
+                            </tr>
+                        `).join('')}
+                    </tbody>
+                </table>
+            </div>
+        `;
+        el.querySelectorAll('[data-admin-user]').forEach((node) => {
+            node.addEventListener('click', () => {
+                const id = node.getAttribute('data-admin-user');
+                if (!id) return;
+                const userSelect = document.getElementById('adminFilterUser');
+                if (userSelect) userSelect.value = id;
+                renderAdminContacts();
+                openAdminUserDetail(id);
+            });
+        });
+    }
+
+    function renderAdminNetwork(network) {
+        const el = document.getElementById('adminNetwork');
+        if (!el) return;
+        const industries = network?.industries || [];
+        const companies = network?.companies || [];
+        el.innerHTML = `
+            <p class="hero-sub" style="margin:0 0 12px;">
+                ${escapeHtml(String(network?.totalContacts || 0))} contacts ·
+                ${escapeHtml(String(network?.uniqueIndustries || 0))} industries ·
+                ${escapeHtml(String(network?.uniqueCompanies || 0))} companies
+            </p>
+            <div class="admin-rollup">
+                <div>
+                    <h4 class="admin-rollup__title">Top categories</h4>
+                    <ul class="admin-rollup__list">
+                        ${industries.slice(0, 12).map((row) => `
+                            <li>
+                                <button type="button" class="admin-rollup__btn" data-admin-industry="${escapeHtml(row.name)}">
+                                    <span>${escapeHtml(row.name)}</span><strong>${escapeHtml(String(row.count))}</strong>
+                                </button>
+                            </li>
+                        `).join('') || '<li>No data</li>'}
+                    </ul>
+                </div>
+                <div>
+                    <h4 class="admin-rollup__title">Top companies</h4>
+                    <ul class="admin-rollup__list">
+                        ${companies.slice(0, 12).map((row) => `
+                            <li>
+                                <button type="button" class="admin-rollup__btn" data-admin-company="${escapeHtml(row.name)}">
+                                    <span>${escapeHtml(row.name)}</span><strong>${escapeHtml(String(row.count))}</strong>
+                                </button>
+                            </li>
+                        `).join('') || '<li>No data</li>'}
+                    </ul>
+                </div>
+            </div>
+        `;
+        el.querySelectorAll('[data-admin-industry]').forEach((node) => {
+            node.addEventListener('click', () => {
+                const select = document.getElementById('adminFilterIndustry');
+                if (select) select.value = node.getAttribute('data-admin-industry') || '';
+                renderAdminContacts();
+                document.getElementById('adminContactsList')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            });
+        });
+        el.querySelectorAll('[data-admin-company]').forEach((node) => {
+            node.addEventListener('click', () => {
+                const search = document.getElementById('adminContactSearch');
+                if (search) search.value = node.getAttribute('data-admin-company') || '';
+                renderAdminContacts();
+                document.getElementById('adminContactsList')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            });
+        });
+    }
+
+    async function loadAdminDashboard() {
+        if (!isAdminUser) return;
+        const statsEl = document.getElementById('adminStats');
+        const usersEl = document.getElementById('adminUsers');
+        const networkEl = document.getElementById('adminNetwork');
+        const contactsEl = document.getElementById('adminContactsList');
+        if (statsEl) statsEl.innerHTML = '<p class="hero-sub">Loading…</p>';
+        if (usersEl) usersEl.innerHTML = '<p class="hero-sub">Loading…</p>';
+        if (networkEl) networkEl.innerHTML = '<p class="hero-sub">Loading…</p>';
+        if (contactsEl) contactsEl.innerHTML = '<p class="hero-sub">Loading contacts…</p>';
+        try {
+            const [statsRes, usersRes, networkRes, contactsRes] = await Promise.all([
+                fetch(`${API_URL}/admin/stats`, { headers: authHeaders(), credentials: 'include' }),
+                fetch(`${API_URL}/admin/users`, { headers: authHeaders(), credentials: 'include' }),
+                fetch(`${API_URL}/admin/network`, { headers: authHeaders(), credentials: 'include' }),
+                fetch(`${API_URL}/admin/contacts`, { headers: authHeaders(), credentials: 'include' }),
+            ]);
+            if ([statsRes, usersRes, networkRes, contactsRes].some((res) => res.status === 403)) {
+                isAdminUser = false;
+                updateAdminNavVisibility();
+                showToast('Admin access required', 'error');
+                switchToTab('scan');
+                return;
+            }
+            const statsData = await statsRes.json().catch(() => ({}));
+            const usersData = await usersRes.json().catch(() => ({}));
+            const networkData = await networkRes.json().catch(() => ({}));
+            const contactsDataResp = await contactsRes.json().catch(() => ({}));
+            if (!statsRes.ok) throw new Error(statsData.error || 'Could not load admin stats');
+            if (!usersRes.ok) throw new Error(usersData.error || 'Could not load users');
+            if (!networkRes.ok) throw new Error(networkData.error || 'Could not load network');
+            if (!contactsRes.ok) throw new Error(contactsDataResp.error || 'Could not load contacts');
+            adminContactsCache = Array.isArray(contactsDataResp.contacts) ? contactsDataResp.contacts : [];
+            renderAdminStats(statsData.stats || {});
+            renderAdminUsers(usersData.users || []);
+            refreshAdminFilterOptions();
+            renderAdminNetwork(networkData.network || {});
+            renderAdminContacts();
+        } catch (error) {
+            if (statsEl) statsEl.innerHTML = `<p class="hero-sub">${escapeHtml(error.message || 'Failed to load')}</p>`;
+            if (usersEl) usersEl.innerHTML = '';
+            if (networkEl) networkEl.innerHTML = '';
+            if (contactsEl) contactsEl.innerHTML = `<p class="hero-sub">${escapeHtml(error.message || 'Could not load contacts')}</p>`;
+        }
+    }
+
+    async function openAdminUserDetail(targetUserId) {
+        const detail = document.getElementById('adminDetail');
+        const title = document.getElementById('adminDetailTitle');
+        const body = document.getElementById('adminDetailBody');
+        if (!detail || !body) return;
+        adminSelectedUserId = targetUserId;
+        const user = adminUsersCache.find((row) => row.id === targetUserId);
+        if (title) {
+            title.textContent = user
+                ? `@${user.username || 'user'} · ${user.email || 'no email'}`
+                : 'User detail';
+        }
+        detail.classList.remove('hidden');
+        body.innerHTML = '<p class="hero-sub">Loading referrals…</p>';
+        try {
+            const referralsRes = await fetch(`${API_URL}/admin/users/${encodeURIComponent(targetUserId)}/referrals`, {
+                headers: authHeaders(),
+                credentials: 'include',
+            });
+            const referralsDataResp = await referralsRes.json().catch(() => ({}));
+            if (!referralsRes.ok) throw new Error(referralsDataResp.error || 'Could not load referrals');
+            const referrals = referralsDataResp.referrals || [];
+            const ownedCount = adminContactsCache.filter((contact) => contact.userId === targetUserId).length;
+            body.innerHTML = `
+                <p class="hero-sub">${escapeHtml(String(ownedCount))} contact${ownedCount === 1 ? '' : 's'} from this user ${ownedCount === 1 ? 'is' : 'are'} shown in All contacts above.</p>
+                <h4 class="admin-detail__section">Referrals (${referrals.length})</h4>
+                <div class="admin-table-wrap">
+                    <table class="admin-table admin-table--dense">
+                        <thead>
+                            <tr>
+                                <th>From</th>
+                                <th>To</th>
+                                <th>Contact</th>
+                                <th>Note</th>
+                                <th>Status</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${referrals.map((r) => `
+                                <tr>
+                                    <td>@${escapeHtml(r.fromUsername || '—')}</td>
+                                    <td>@${escapeHtml(r.toUsername || '—')}</td>
+                                    <td>${escapeHtml(r.contact?.name || r.contact?.company || '—')}<div class="admin-muted">${escapeHtml(r.contact?.phone || '')}</div></td>
+                                    <td>${escapeHtml(r.note || '')}</td>
+                                    <td>${escapeHtml(r.status || '')}</td>
+                                </tr>
+                            `).join('') || '<tr><td colspan="5">No referrals</td></tr>'}
+                        </tbody>
+                    </table>
+                </div>
+            `;
+        } catch (error) {
+            body.innerHTML = `<p class="hero-sub">${escapeHtml(error.message || 'Could not load user detail')}</p>`;
+        }
+    }
+
+    document.getElementById('adminDetailClose')?.addEventListener('click', () => {
+        document.getElementById('adminDetail')?.classList.add('hidden');
+        adminSelectedUserId = null;
+    });
+    document.getElementById('adminContactDetailClose')?.addEventListener('click', () => {
+        renderAdminContactDetail(null);
+        renderAdminContacts();
+    });
+    ['adminContactSearch', 'adminUserSearch'].forEach((id) => {
+        document.getElementById(id)?.addEventListener('input', () => {
+            if (id === 'adminUserSearch') renderAdminUsers();
+            else renderAdminContacts();
+        });
+    });
+    ['adminFilterIndustry', 'adminFilterSpecialty', 'adminFilterUser', 'adminSortContacts'].forEach((id) => {
+        document.getElementById(id)?.addEventListener('change', () => renderAdminContacts());
+    });
+    document.getElementById('adminClearFilters')?.addEventListener('click', () => {
+        const search = document.getElementById('adminContactSearch');
+        if (search) search.value = '';
+        ['adminFilterIndustry', 'adminFilterSpecialty', 'adminFilterUser'].forEach((id) => {
+            const el = document.getElementById(id);
+            if (el) el.value = '';
+        });
+        renderAdminContacts();
+    });
+
     // Initialize the application
     async function initializeApp() {
         if (initializeAppPromise) return initializeAppPromise;
@@ -4610,14 +6453,17 @@ document.addEventListener('DOMContentLoaded', () => {
                 } else {
                     setBootStatus('Ready to sign in');
                     updateHeaderAuth(null);
-                    showSignInModal();
+                    if (!window.location.pathname.startsWith('/r/')) {
+                        showSignInModal();
+                    }
                 }
             } catch (error) {
                 console.error('Error during initialization:', error);
-                if (!userId) showSignInModal();
+                if (!userId && !window.location.pathname.startsWith('/r/')) showSignInModal();
             } finally {
                 authReady = true;
                 dismissBootSplash();
+                maybeOpenReferralFromPath();
             }
         })();
         return initializeAppPromise;
@@ -4880,7 +6726,7 @@ document.addEventListener('DOMContentLoaded', () => {
             );
         } catch (error) {
             console.error('Authentication error:', error);
-            hideAuthLoading();
+            hideAuthLoading(true);
             signInError.textContent = error.message || 'Failed to sign in. Please check your credentials.';
             signInError.classList.remove('hidden');
         } finally {
@@ -5681,7 +7527,7 @@ document.addEventListener('DOMContentLoaded', () => {
         document.body.classList.toggle('camera-live', isLive);
         cameraIdle?.classList.toggle('hidden', isLive);
         cameraLiveUi?.classList.toggle('hidden', !isLive);
-        setMascotSrc(isLive ? 'assets/mascot-scanning.svg' : 'assets/mascot-idle.svg');
+        setMascotSrc(isLive ? '/assets/mascot-scanning.svg' : '/assets/mascot-idle.svg');
         if (isLive) startGuideAlignLoop();
         else stopGuideAlignLoop();
     }
@@ -5869,7 +7715,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     }
                     const side = awaitingBackSide ? 'back' : 'front';
                     resolve(new File([blob], `folio-frame-${side}-${Date.now()}.jpg`, { type: 'image/jpeg' }));
-                }, 'image/jpeg', 0.92);
+                }, 'image/jpeg', 0.78);
             });
 
             if (awaitingBackSide && pendingFrontFile) {
@@ -5878,7 +7724,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 awaitingBackSide = false;
                 hideFlipBar();
                 stopLiveCamera();
-                setMascotSrc('assets/mascot-scanning.svg');
+                setMascotSrc('/assets/mascot-scanning.svg');
                 await ingestImageFiles([front, file], { pairSides: true, alreadyCropped: true });
                 return;
             }
@@ -5959,8 +7805,9 @@ document.addEventListener('DOMContentLoaded', () => {
         openPhotoLibrary(e.currentTarget);
     });
 
-    // Auto-open camera on phones/tablets only — laptops start from drop/upload
-    if (!isWideAppLayout() && !scanContent?.classList.contains('hidden')) {
+    // Auto-open camera on phones/tablets only — laptops start from drop/upload.
+    // Public referral links must stay on the slip, not jump into camera/sign-in.
+    if (!isWideAppLayout() && !scanContent?.classList.contains('hidden') && !window.location.pathname.startsWith('/r/')) {
         window.setTimeout(() => startLiveCamera(cameraPanel, { fallbackToLibrary: false }), 350);
     }
     scanTab?.addEventListener('click', () => {
@@ -5973,9 +7820,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (networkContent?.classList.contains('hidden')) return;
         window.clearTimeout(networkResizeTimer);
         networkResizeTimer = window.setTimeout(() => {
-            if (typeof updateNetworkVisualization === 'function' && contactsData.length > 1) {
-                updateNetworkVisualization();
-            }
+            updateNetworkAssistantCopy();
+            fitNetworkAssistant();
         }, 250);
     });
 
@@ -6682,6 +8528,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Register service worker + premium PWA experience (iOS + Android)
     const installAppBtn = document.getElementById('installAppBtn');
+    const installBanner = document.getElementById('installBanner');
+    const installBannerBtn = document.getElementById('installBannerBtn');
+    const installBannerTitle = document.getElementById('installBannerTitle');
+    const installBannerSub = document.getElementById('installBannerSub');
     const installSheet = document.getElementById('installSheet');
     const connectivityBar = document.getElementById('connectivityBar');
     const pwaUpdateBar = document.getElementById('pwaUpdateBar');
@@ -6697,6 +8547,51 @@ document.addEventListener('DOMContentLoaded', () => {
     function isIosDevice() {
         return /iphone|ipad|ipod/i.test(navigator.userAgent)
             || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    }
+
+    function isInstallDismissed() {
+        const dismissed = localStorage.getItem('folio_install_dismissed');
+        return Boolean(dismissed && Date.now() - Number(dismissed) < 7 * 86400000);
+    }
+
+    function markInstallDismissed() {
+        localStorage.setItem('folio_install_dismissed', String(Date.now()));
+    }
+
+    function canOneTapInstall() {
+        return Boolean(deferredInstallPrompt) && !isStandaloneDisplay();
+    }
+
+    function refreshInstallUi() {
+        if (isStandaloneDisplay()) {
+            document.body.classList.add('is-standalone');
+            installAppBtn?.classList.add('hidden');
+            installBanner?.classList.add('hidden');
+            return;
+        }
+        installAppBtn?.classList.remove('hidden');
+        if (isInstallDismissed()) {
+            installBanner?.classList.add('hidden');
+            return;
+        }
+        if (installBannerTitle) {
+            installBannerTitle.textContent = canOneTapInstall()
+                ? 'Install Folio'
+                : (isIosDevice() ? 'Add Folio to Home Screen' : 'Install Folio');
+        }
+        if (installBannerSub) {
+            installBannerSub.textContent = canOneTapInstall()
+                ? 'One tap — opens like a phone app'
+                : (isIosDevice()
+                    ? 'Safari → Share → Add to Home Screen'
+                    : 'Add to home screen for the app experience');
+        }
+        if (installBannerBtn) {
+            installBannerBtn.textContent = canOneTapInstall()
+                ? 'Install'
+                : (isIosDevice() ? 'How to' : 'Install');
+        }
+        installBanner?.classList.remove('hidden');
     }
 
     function dismissBootSplash() {
@@ -6757,46 +8652,72 @@ document.addEventListener('DOMContentLoaded', () => {
         deferredInstallPrompt.prompt();
         const choice = await deferredInstallPrompt.userChoice;
         deferredInstallPrompt = null;
-        installAppBtn?.classList.add('hidden');
         closeInstallSheet();
+        refreshInstallUi();
         if (choice.outcome === 'accepted') {
+            markInstallDismissed();
+            installBanner?.classList.add('hidden');
+            installAppBtn?.classList.add('hidden');
             showToast('Folio installed', 'success');
         }
+    }
+
+    function handleInstallCta() {
+        // Android/Chrome: true one-tap native install when available.
+        if (canOneTapInstall()) {
+            promptNativeInstall();
+            return;
+        }
+        // iOS (and fallbacks): Apple blocks programmatic install — show Share steps.
+        openInstallSheet();
     }
 
     if (isStandaloneDisplay()) {
         document.body.classList.add('is-standalone');
         installAppBtn?.classList.add('hidden');
+        installBanner?.classList.add('hidden');
     } else {
-        // Show install affordance after a short delay (premium, not pushy)
         setTimeout(() => {
             if (isStandaloneDisplay()) return;
-            const dismissed = localStorage.getItem('folio_install_dismissed');
-            if (dismissed && Date.now() - Number(dismissed) < 7 * 86400000) return;
-            installAppBtn?.classList.remove('hidden');
-        }, 1800);
+            refreshInstallUi();
+            // Soft nudge for first-time iPhone Safari users.
+            if (isIosDevice() && !isInstallDismissed() && !localStorage.getItem('folio_ios_install_shown')) {
+                localStorage.setItem('folio_ios_install_shown', '1');
+                openInstallSheet();
+            }
+        }, 1600);
     }
 
     window.addEventListener('beforeinstallprompt', (e) => {
         e.preventDefault();
         deferredInstallPrompt = e;
-        if (!isStandaloneDisplay()) {
-            installAppBtn?.classList.remove('hidden');
-        }
+        refreshInstallUi();
     });
 
     window.addEventListener('appinstalled', () => {
         deferredInstallPrompt = null;
+        markInstallDismissed();
         installAppBtn?.classList.add('hidden');
+        installBanner?.classList.add('hidden');
         closeInstallSheet();
-        localStorage.setItem('folio_install_dismissed', String(Date.now()));
         showToast('Folio is on your home screen', 'success');
     });
 
-    installAppBtn?.addEventListener('click', openInstallSheet);
+    installAppBtn?.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        closeAccountMenu();
+        handleInstallCta();
+    });
+    installBannerBtn?.addEventListener('click', handleInstallCta);
+    document.getElementById('installBannerDismiss')?.addEventListener('click', () => {
+        markInstallDismissed();
+        installBanner?.classList.add('hidden');
+    });
     document.getElementById('closeInstallSheet')?.addEventListener('click', () => {
-        localStorage.setItem('folio_install_dismissed', String(Date.now()));
+        markInstallDismissed();
         closeInstallSheet();
+        refreshInstallUi();
     });
     installSheet?.addEventListener('click', (e) => {
         if (e.target === installSheet) closeInstallSheet();
@@ -6821,10 +8742,13 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (e) { /* ignore */ }
 
     if ('serviceWorker' in navigator) {
-        navigator.serviceWorker.register('/sw.js?v=13').then((reg) => {
+        navigator.serviceWorker.register('/sw.js?v=52').then((reg) => {
             const showUpdate = (worker) => {
                 waitingWorker = worker;
                 pwaUpdateBar?.classList.remove('hidden');
+                requestAnimationFrame(() => {
+                    if (typeof fitNetworkAssistant === 'function') fitNetworkAssistant();
+                });
             };
 
             if (reg.waiting) showUpdate(reg.waiting);
